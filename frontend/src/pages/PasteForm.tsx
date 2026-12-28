@@ -37,7 +37,7 @@ import { whisperNote, sharePayload } from "../lib/whisper";
 import { agentReceipt } from "../lib/agent";
 import { sniffFormatFromText } from "../lib/sniffFormat";
 import { incomingShareText } from "../lib/shareIncoming";
-import { MAX_PASTE_BYTES, composerStats, isTextFile, sniffFormat } from "../lib/composer";
+import { MAX_PASTE_BYTES, composerStats, isTextFile, sniffFormat, utf8Bytes } from "../lib/composer";
 import { useAuth } from "../stores/auth";
 
 const formatOptions: Array<{ label: string; value: PasteFormat }> = [
@@ -151,14 +151,21 @@ export const PasteFormPage = () => {
   const idleRef = useRef(0);
   const [isDragging, setIsDragging] = useState(false);
 
-  const setLiveContent = (next: string) => {
+  useEffect(() => () => window.clearTimeout(idleRef.current), []);
+
+  // Only typing may defer rendering. Replacements must cancel any earlier edit.
+  const updateContent = (next: string, defer = false) => {
+    window.clearTimeout(idleRef.current);
     contentRef.current = next;
-    if (typeof window !== "undefined" && window.matchMedia("(max-width: 768px)").matches) {
-      window.clearTimeout(idleRef.current);
+    if (defer) {
       idleRef.current = window.setTimeout(() => setContent(next), 200);
-      return;
+    } else {
+      setContent(next);
     }
-    setContent(next);
+  };
+
+  const setLiveContent = (next: string) => {
+    updateContent(next, window.matchMedia?.("(max-width: 768px)").matches);
   };
 
   useEffect(() => {
@@ -173,12 +180,11 @@ export const PasteFormPage = () => {
   const stats = composerStats(content);
 
   const applyText = (next: string, filename?: string) => {
-    if (new TextEncoder().encode(next).byteLength > MAX_PASTE_BYTES) {
+    if (utf8Bytes(next) > MAX_PASTE_BYTES) {
       toast.error("That file is over 1 MB");
       return;
     }
-    contentRef.current = next;
-    setContent(next);
+    updateContent(next);
     if (filename) {
       const sniffed = sniffFormat(filename);
       if (sniffed) {
@@ -248,8 +254,7 @@ export const PasteFormPage = () => {
       }
       setPasteEncryption(usedEncryption);
       setPasteEncryptionKey(usedEncryptionKey);
-      setContent("");
-      contentRef.current = "";
+      updateContent("");
       setShareUrl(result.shareableUrl);
       setCreatedPasteId(result.id);
       setShortShareUrl(result.shortUrl ?? null);
@@ -299,7 +304,7 @@ export const PasteFormPage = () => {
         return;
       }
     }
-    if (new TextEncoder().encode(writeCredential).byteLength > 4096) {
+    if (utf8Bytes(writeCredential) > 4096) {
       toast.error("Invalid write credential", {
         description: "Write credentials must be 4096 bytes or smaller.",
       });

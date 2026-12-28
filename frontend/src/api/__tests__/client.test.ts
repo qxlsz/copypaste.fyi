@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import {
   createPaste,
+  fetchAuthProviders,
   fetchPaste,
   fetchUserPastes,
   loginWithSignature,
@@ -32,6 +33,24 @@ function makeResponse(
     json: () => Promise.resolve(JSON.parse(body)),
   };
 }
+
+describe("provider discovery", () => {
+  it("loads public settings without credentials through the development proxy", async () => {
+    const providers = { google: "example", challenge: true };
+    mockFetch.mockResolvedValueOnce(makeResponse(200, JSON.stringify(providers)));
+    await expect(fetchAuthProviders()).resolves.toEqual(providers);
+    expect(mockFetch).toHaveBeenCalledWith("/api/auth/providers", { credentials: "omit" });
+  });
+
+  it("falls back when providers are unavailable or malformed", async () => {
+    mockFetch.mockResolvedValueOnce(makeResponse(404, "{}"))
+      .mockResolvedValueOnce(makeResponse(200, "invalid"))
+      .mockRejectedValueOnce(new Error("offline"));
+    for (let i = 0; i < 3; i++) {
+      await expect(fetchAuthProviders()).resolves.toBeNull();
+    }
+  });
+});
 
 describe("jsonFetch error sanitization", () => {
   it("throws generic message for 500 errors, not raw server body", async () => {

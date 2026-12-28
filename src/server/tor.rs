@@ -36,7 +36,6 @@ pub enum TorConfigError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use once_cell::sync::Lazy;
     use rocket::{
         get,
         http::{uri::Host, Header},
@@ -47,7 +46,7 @@ mod tests {
     use std::ffi::OsString;
     use std::sync::Mutex;
 
-    static ENV_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
     const TOR_ENV_VARS: [&str; 2] = ["COPYPASTE_ONION_HOST", "COPYPASTE_ONION_INGRESS_TOKEN"];
 
     struct EnvSnapshot(Vec<(&'static str, Option<OsString>)>);

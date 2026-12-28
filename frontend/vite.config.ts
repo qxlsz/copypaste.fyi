@@ -4,7 +4,7 @@ import mkcert from "vite-plugin-mkcert";
 
 // https://vite.dev/config/
 export default defineConfig(({ mode }) => {
-  const env = loadEnv(mode, process.cwd(), "");
+  const env = loadEnv(mode, process.cwd(), "VITE_API_BASE");
 
   // Only require VITE_API_BASE when actually deploying to Vercel (not local builds)
   if (mode === "production" && !env.VITE_API_BASE && process.env.VERCEL) {

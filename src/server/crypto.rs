@@ -540,11 +540,9 @@ pub(super) fn validate_verifier_base_url(raw: &str) -> Result<reqwest::Url, Stri
 
 fn strict_verification_from_env() -> Result<bool, String> {
     match std::env::var("COPYPASTE_REQUIRE_CRYPTO_VERIFICATION") {
-        Ok(value) => match value.trim().to_ascii_lowercase().as_str() {
-            "1" | "true" | "yes" | "on" => Ok(true),
-            "0" | "false" | "no" | "off" => Ok(false),
-            _ => Err("COPYPASTE_REQUIRE_CRYPTO_VERIFICATION must be true or false".to_string()),
-        },
+        Ok(value) => super::config::parse_bool(&value).ok_or_else(|| {
+            "COPYPASTE_REQUIRE_CRYPTO_VERIFICATION must be true or false".to_string()
+        }),
         Err(std::env::VarError::NotPresent) => Ok(false),
         Err(std::env::VarError::NotUnicode(_)) => {
             Err("COPYPASTE_REQUIRE_CRYPTO_VERIFICATION must contain valid UTF-8".to_string())

@@ -812,7 +812,7 @@ pub enum PasteStoreInitError {
 pub fn create_paste_store() -> Result<SharedPasteStore, PasteStoreInitError> {
     // Fly secrets override fly.toml [env]. A dedicated force switch lets the
     // public site stay on process memory even when a redis secret is still set.
-    if env_flag_enabled("COPYPASTE_FORCE_MEMORY") {
+    if server::config::env_flag_enabled("COPYPASTE_FORCE_MEMORY") {
         return Ok(Arc::new(MemoryPasteStore::new()));
     }
     let configured = match env::var("COPYPASTE_PERSISTENCE_BACKEND") {
@@ -842,18 +842,6 @@ pub fn create_paste_store() -> Result<SharedPasteStore, PasteStoreInitError> {
     }
 }
 
-fn env_flag_enabled(name: &str) -> bool {
-    env::var(name)
-        .ok()
-        .map(|value| {
-            matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
-        .unwrap_or(false)
-}
-
 pub mod vault {
     use super::PersistenceAdapter;
     use std::sync::Arc;
@@ -871,14 +859,13 @@ pub mod vault {
 mod tests {
     use super::*;
     use async_trait::async_trait;
-    use once_cell::sync::Lazy;
     use std::collections::{HashMap, VecDeque};
     use std::ffi::OsString;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use tokio::sync::{oneshot, Notify};
 
-    static STORE_ENV_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+    static STORE_ENV_LOCK: Mutex<()> = Mutex::new(());
 
     struct EnvSnapshot(Vec<(&'static str, Option<OsString>)>);
 

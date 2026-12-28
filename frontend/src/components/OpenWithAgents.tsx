@@ -12,7 +12,7 @@ import {
   PerplexityMark,
   WhatsAppMark,
 } from "./AgentMarks";
-import { API_BASE } from "../api/client";
+import { API_BASE, fetchAuthProviders } from "../api/client";
 import { gmailShareHref, whatsappShareHref } from "../lib/googleShare";
 import {
   GROK_BOT_ADD_PROMPT,
@@ -60,16 +60,11 @@ export const OpenWithAgents = ({ url }: { url: string }) => {
 
   useEffect(() => {
     let cancelled = false;
-    void fetch(`${API_BASE}/auth/providers`, { credentials: "omit" })
-      .then((response) => (response.ok ? response.json() : null))
-      .then((body: { google?: string | null } | null) => {
-        if (!cancelled && typeof body?.google === "string" && body.google) {
-          setGoogleClientId(body.google);
-        }
-      })
-      .catch(() => {
-        /* public site may not expose providers */
-      });
+    void fetchAuthProviders().then((providers) => {
+      if (!cancelled && typeof providers?.google === "string" && providers.google) {
+        setGoogleClientId(providers.google);
+      }
+    });
     return () => {
       cancelled = true;
     };

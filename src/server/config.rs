@@ -343,36 +343,32 @@ impl Config {
         }
         // Retention knobs consumed by paste creation (default applied when the
         // request omits retention_minutes; max rejects longer retentions).
-        if std::env::var("COPYPASTE_RETENTION_DEFAULT_MINUTES").is_err() {
-            if let Some(minutes) = parse_duration_minutes(&self.retention.default) {
-                if minutes > 0 {
-                    std::env::set_var("COPYPASTE_RETENTION_DEFAULT_MINUTES", minutes.to_string());
+        for (name, duration) in [
+            (
+                "COPYPASTE_RETENTION_DEFAULT_MINUTES",
+                &self.retention.default,
+            ),
+            ("COPYPASTE_RETENTION_MAX_MINUTES", &self.retention.max),
+        ] {
+            if std::env::var(name).is_err() {
+                if let Some(minutes) = parse_duration_minutes(duration).filter(|&n| n > 0) {
+                    std::env::set_var(name, minutes.to_string());
                 }
             }
         }
-        if std::env::var("COPYPASTE_RETENTION_MAX_MINUTES").is_err() {
-            if let Some(minutes) = parse_duration_minutes(&self.retention.max) {
-                if minutes > 0 {
-                    std::env::set_var("COPYPASTE_RETENTION_MAX_MINUTES", minutes.to_string());
-                }
-            }
-        }
-        // Rate-limit knobs consumed by rate_limit::PasteRateLimiter::from_env.
-        if std::env::var("COPYPASTE_RATE_LIMIT_CREATES").is_err()
-            && self.rate_limit.creates_per_minute > 0
-        {
-            std::env::set_var(
+        for (name, limit) in [
+            (
                 "COPYPASTE_RATE_LIMIT_CREATES",
-                self.rate_limit.creates_per_minute.to_string(),
-            );
-        }
-        if std::env::var("COPYPASTE_RATE_LIMIT_READS").is_err()
-            && self.rate_limit.reads_per_minute > 0
-        {
-            std::env::set_var(
+                self.rate_limit.creates_per_minute,
+            ),
+            (
                 "COPYPASTE_RATE_LIMIT_READS",
-                self.rate_limit.reads_per_minute.to_string(),
-            );
+                self.rate_limit.reads_per_minute,
+            ),
+        ] {
+            if limit > 0 && std::env::var(name).is_err() {
+                std::env::set_var(name, limit.to_string());
+            }
         }
     }
 }
@@ -434,7 +430,22 @@ fn parse_byte_size(input: &str) -> Option<usize> {
         .and_then(|value| value.checked_mul(multiplier))
 }
 
-fn parse_bool(input: &str) -> Option<bool> {
+/// Feature and auth switches accept blank as disabled, but reject other invalid values.
+pub(super) fn boolean_env(name: &str) -> bool {
+    match std::env::var(name) {
+        Ok(value) if !value.trim().is_empty() => {
+            parse_bool(&value).unwrap_or_else(|| panic!("{name} must be true or false"))
+        }
+        _ => false,
+    }
+}
+
+/// Opt-in switches ignore unrecognized values.
+pub(crate) fn env_flag_enabled(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|value| parse_bool(&value) == Some(true))
+}
+
+pub(super) fn parse_bool(input: &str) -> Option<bool> {
     match input.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" => Some(true),
         "0" | "false" | "no" | "off" => Some(false),
@@ -474,7 +485,7 @@ pub const EXAMPLE_CONFIG: &str = r#"# copypaste.fyi server configuration
 [server]
 address = "0.0.0.0"        # COPYPASTE_ADDRESS  — bind address
 port = 8000                 # COPYPASTE_PORT     — listen port
-max_paste_size = "1mb"      # COPYPASTE_MAX_PASTE_SIZE
+max_paste_size = "1mb"      # COPYPASTE_MAX_PASTE_SIZE uses decimal bytes, e.g. 1048576
 
 [storage]
 backend = "memory"          # COPYPASTE_STORAGE_BACKEND — memory | redis
@@ -484,8 +495,8 @@ path = "./copypaste.db"     # COPYPASTE_STORAGE_PATH
 
 [auth]
 token = ""                  # COPYPASTE_AUTH_TOKEN
-                            # If non-empty, all write requests require:
-                            #   X-CopyPaste-Write-Token: <token>
+                            # Clients send X-CopyPaste-Write-Token.
+                            # A token alone leaves anonymous writes open.
 require_write_auth = false  # COPYPASTE_REQUIRE_WRITE_AUTH
                             # true rejects anonymous writes even without a token
 
@@ -507,10 +518,10 @@ level = "info"              # COPYPASTE_LOG_LEVEL  — error | warn | info | deb
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{LazyLock, Mutex};
+    use std::sync::Mutex;
 
     // Serialize tests that mutate env vars to prevent interference when tests run in parallel.
-    static ENV_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     fn write_temp_config(content: &str) -> PathBuf {
         // Include PID so concurrent nextest processes don't share the same file.
@@ -519,6 +530,19 @@ mod tests {
         let path = std::env::temp_dir().join(format!("copypaste_cfg_test_{pid}_{id:?}.toml"));
         std::fs::write(&path, content).expect("write temp config");
         path
+    }
+
+    #[test]
+    fn boolean_aliases_are_case_insensitive_and_distinguish_invalid_values() {
+        for value in ["1", " true ", "YES", "On"] {
+            assert_eq!(parse_bool(value), Some(true));
+        }
+        for value in ["0", " false ", "NO", "Off"] {
+            assert_eq!(parse_bool(value), Some(false));
+        }
+        for value in ["", "  ", "enabled", "2"] {
+            assert_eq!(parse_bool(value), None);
+        }
     }
 
     #[test]

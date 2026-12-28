@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import "@testing-library/jest-dom/vitest";
@@ -27,6 +27,34 @@ const renderApp = () => {
 };
 
 describe("App", () => {
+  beforeEach(() => {
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({})));
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("keeps pasted text when a pending mobile edit expires", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("matchMedia", (query: string) => ({ matches: query.includes("max-width") }));
+    vi.stubGlobal("navigator", {
+      clipboard: { readText: async () => "from clipboard" },
+    });
+    renderApp();
+    const editor = screen.getByPlaceholderText(/Type here/);
+    fireEvent.input(editor, { target: { value: "typed" } });
+    const paste = screen.getByRole("button", { name: "Paste" });
+    paste.focus();
+    await act(async () => {
+      fireEvent.click(paste);
+    });
+    expect(editor).toHaveValue("from clipboard");
+    act(() => vi.advanceTimersByTime(250));
+    expect(editor).toHaveValue("from clipboard");
+  });
+
   it("renders without crashing", () => {
     expect(() => renderApp()).not.toThrow();
   });

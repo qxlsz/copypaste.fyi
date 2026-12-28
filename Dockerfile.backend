@@ -1,7 +1,7 @@
 # Backend-only Dockerfile for Fly.io deployments
 # Now includes both Rust backend and OCaml crypto verifier
 
-FROM rust:1.88 AS rust-builder
+FROM rust:1.89 AS rust-builder
 WORKDIR /app
 
 # Build args for version info (GIT_COMMIT_MESSAGE intentionally omitted —
@@ -113,7 +113,6 @@ LABEL org.opencontainers.image.revision="${GIT_COMMIT}"
 
 ENV ROCKET_ADDRESS=0.0.0.0
 ENV ROCKET_PORT=8000
-ENV COPYPASTE_VERSION=0.1.0-docker
 EXPOSE 8000 8001
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \

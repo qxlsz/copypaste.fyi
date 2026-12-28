@@ -84,9 +84,9 @@ sudo cp contrib/systemd/copypaste.service /etc/systemd/system/
 sudo systemctl enable --now copypaste
 ```
 
-Docker, from a clone. Compose waits on the OCaml verifier by default.
-Set `COPYPASTE_REQUIRE_CRYPTO_VERIFICATION=false` in `.env` if you only
-need plaintext pastes and want to skip that image.
+Docker, from a clone. Compose always starts the OCaml verifier and waits for
+its health check. Setting `COPYPASTE_REQUIRE_CRYPTO_VERIFICATION=false` in
+`.env` makes verification failures non-blocking after startup.
 
 ```bash
 docker compose up --build
@@ -244,4 +244,4 @@ Generate a token once, save it in a password manager, then paste the same value 
 openssl rand -base64 48 | tr '+/' '-_' | tr -d '=' | head -c 48
 ```
 
-Full env list: [CLAUDE.md](../CLAUDE.md).
+See the [environment reference](environment.md) for defaults and Compose overrides.

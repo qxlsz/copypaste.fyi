@@ -34,7 +34,7 @@ const guardedApiHeaderOptions = (
 // Bearer credentials are opt-in per endpoint and are never attached unless the
 // request targets the exact origin configured for the API. This prevents a
 // future absolute-URL refactor from accidentally disclosing a live session.
-const sessionRequestOptions = (
+const bearerRequestOptions = (
   url: string,
   token?: string | null,
 ): Pick<RequestInit, "credentials" | "headers" | "redirect"> => {
@@ -116,7 +116,22 @@ const jsonFetch = async <T>(input: RequestInfo, init?: RequestInit): Promise<T> 
   }
 };
 
-let createChallengeRequired: boolean | null = false;
+interface AuthProviders {
+  challenge?: boolean;
+  google?: string | null;
+}
+
+export const fetchAuthProviders = async (): Promise<AuthProviders | null> => {
+  try {
+    const response = await fetch(`${API_BASE}/auth/providers`, { credentials: "omit" });
+    return response.ok ? await response.json() : null;
+  } catch {
+    // Provider discovery is optional on public and self-hosted instances.
+    return null;
+  }
+};
+
+let createChallengeRequired = false;
 
 export const enableCreateChallenge = (on: boolean): void => {
   createChallengeRequired = on;
@@ -201,10 +216,7 @@ export const setAdminToken = (token: string): void => {
 
 export const fetchStatsSummary = async (): Promise<StatsSummary> => {
   const url = `${API_BASE}/stats/summary`;
-  const token = adminToken();
-  return jsonFetch<StatsSummary>(url, {
-    ...(token ? guardedApiHeaderOptions(url, { Authorization: `Bearer ${token}` }) : undefined),
-  });
+  return jsonFetch<StatsSummary>(url, bearerRequestOptions(url, adminToken()));
 };
 
 export interface TrafficSummary {
@@ -219,10 +231,7 @@ export interface TrafficSummary {
 
 export const fetchTraffic = async (): Promise<TrafficSummary> => {
   const url = `${API_BASE}/stats/traffic`;
-  const token = adminToken();
-  return jsonFetch<TrafficSummary>(url, {
-    ...(token ? guardedApiHeaderOptions(url, { Authorization: `Bearer ${token}` }) : undefined),
-  });
+  return jsonFetch<TrafficSummary>(url, bearerRequestOptions(url, adminToken()));
 };
 
 export const fetchPaste = async (id: string, key?: string): Promise<PasteViewResponse> => {
@@ -248,9 +257,7 @@ export const fetchUserPasteCount = async (
   token?: string | null,
 ): Promise<{ pasteCount: number }> => {
   const url = `${API_BASE}/user/paste-count?pubkey_hash=${encodeURIComponent(pubkeyHash)}`;
-  return jsonFetch<{ pasteCount: number }>(url, {
-    ...sessionRequestOptions(url, token),
-  });
+  return jsonFetch<{ pasteCount: number }>(url, bearerRequestOptions(url, token));
 };
 
 export const fetchUserPastes = async (
@@ -258,9 +265,7 @@ export const fetchUserPastes = async (
   token?: string | null,
 ): Promise<UserPasteListResponse> => {
   const url = `${API_BASE}/user/pastes?pubkey_hash=${encodeURIComponent(pubkeyHash)}`;
-  return jsonFetch<UserPasteListResponse>(url, {
-    ...sessionRequestOptions(url, token),
-  });
+  return jsonFetch<UserPasteListResponse>(url, bearerRequestOptions(url, token));
 };
 
 export const loginWithSignature = async (
@@ -278,7 +283,7 @@ export const loginWithSignature = async (
 export const logoutUser = async (token?: string | null): Promise<{ success: boolean }> => {
   const url = `${API_BASE}/auth/logout`;
   return jsonFetch<{ success: boolean }>(url, {
-    ...sessionRequestOptions(url, token),
+    ...bearerRequestOptions(url, token),
     method: "POST",
     body: JSON.stringify({}),
   });

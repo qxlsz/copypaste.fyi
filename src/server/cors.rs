@@ -222,13 +222,12 @@ pub fn api_preflight() -> Status {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use once_cell::sync::Lazy;
     use rocket::local::blocking::Client;
     use rocket::{get, routes};
     use std::path::PathBuf;
     use std::sync::Mutex;
 
-    static ENV_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     struct EnvRestore(Option<String>);
 

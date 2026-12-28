@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
+use super::config::boolean_env;
 use super::sessions::SharedSessionStore;
 
 // ── Rate limiter ──────────────────────────────────────────────────────────────
@@ -213,7 +214,7 @@ impl StaticAuthTokens {
             static_token_env("COPYPASTE_AUTH_TOKEN"),
             static_token_env("COPYPASTE_ADMIN_TOKEN"),
         )
-        .with_required_write_auth(required_write_auth_from_env())
+        .with_required_write_auth(boolean_env("COPYPASTE_REQUIRE_WRITE_AUTH"))
         .with_session_writes(boolean_env("COPYPASTE_ALLOW_SESSION_WRITES"))
     }
 
@@ -238,21 +239,6 @@ impl StaticAuthTokens {
     pub fn with_session_writes(mut self, allowed: bool) -> Self {
         self.allow_session_writes = allowed;
         self
-    }
-}
-
-fn required_write_auth_from_env() -> bool {
-    boolean_env("COPYPASTE_REQUIRE_WRITE_AUTH")
-}
-
-fn boolean_env(name: &str) -> bool {
-    let Ok(value) = std::env::var(name) else {
-        return false;
-    };
-    match value.trim().to_ascii_lowercase().as_str() {
-        "" | "0" | "false" | "no" | "off" => false,
-        "1" | "true" | "yes" | "on" => true,
-        _ => panic!("{name} must be true or false"),
     }
 }
 

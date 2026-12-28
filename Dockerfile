@@ -10,7 +10,7 @@ COPY frontend/ ./
 RUN npm run build
 
 # ─── Stage 2: Build Rust binary ───────────────────────────────────────────────
-FROM rust:1.88-bookworm AS builder
+FROM rust:1.89-bookworm AS builder
 WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 COPY src/ ./src/

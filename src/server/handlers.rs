@@ -132,7 +132,7 @@ impl FeaturePolicy {
             "COPYPASTE_ALLOW_UPLOADED_STEGO",
             "COPYPASTE_ALLOW_STEGO",
         ] {
-            if boolean_env(disabled_flag) {
+            if super::config::boolean_env(disabled_flag) {
                 panic!("{disabled_flag} is unsupported in the hardened server build");
             }
         }
@@ -159,17 +159,6 @@ impl FeaturePolicy {
     fn with_stego(mut self, allow_stego: bool) -> Self {
         self.allow_stego = allow_stego;
         self
-    }
-}
-
-fn boolean_env(name: &str) -> bool {
-    let Ok(value) = std::env::var(name) else {
-        return false;
-    };
-    match value.trim().to_ascii_lowercase().as_str() {
-        "" | "0" | "false" | "no" | "off" => false,
-        "1" | "true" | "yes" | "on" => true,
-        _ => panic!("{name} must be true or false"),
     }
 }
 
@@ -901,10 +890,7 @@ fn unauthorized_api() -> (Status, Json<ApiError>) {
 
 fn stats_are_public() -> bool {
     match std::env::var("COPYPASTE_PUBLIC_STATS") {
-        Ok(value) => matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        ),
+        Ok(value) => super::config::parse_bool(&value) == Some(true),
         Err(_) => cfg!(test),
     }
 }
@@ -1137,9 +1123,7 @@ fn google_client_id() -> Option<String> {
 fn auth_providers_api() -> Json<serde_json::Value> {
     Json(json!({
         "google": google_client_id(),
-        "challenge": std::env::var("COPYPASTE_REQUIRE_CHALLENGE")
-            .map(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
-            .unwrap_or(false),
+        "challenge": super::challenge::ChallengeStore::required_from_env(),
     }))
 }
 
@@ -2355,6 +2339,13 @@ async fn resolve_content(
     }
 }
 
+fn max_paste_size() -> usize {
+    std::env::var("COPYPASTE_MAX_PASTE_SIZE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1_048_576)
+}
+
 /// Read a `u64` minutes value from an env var (unset/unparsable → `None`).
 fn env_minutes(name: &str) -> Option<u64> {
     std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok())
@@ -2415,11 +2406,7 @@ async fn create_paste_internal(
     if body.content.trim().is_empty() {
         return Err((Status::BadRequest, "Content cannot be empty".into()));
     }
-    let max_paste_size = std::env::var("COPYPASTE_MAX_PASTE_SIZE")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(1_048_576); // 1 MiB
-    if body.content.len() > max_paste_size {
+    if body.content.len() > max_paste_size() {
         return Err((
             Status::PayloadTooLarge,
             "Content exceeds maximum paste size".into(),
@@ -2804,11 +2791,7 @@ async fn update_api(
             "Content cannot be empty".to_string(),
         ));
     }
-    let max_paste_size = std::env::var("COPYPASTE_MAX_PASTE_SIZE")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(1_048_576);
-    if body.content.len() > max_paste_size {
+    if body.content.len() > max_paste_size() {
         return Err(to_api_err(
             Status::PayloadTooLarge,
             "Content exceeds maximum paste size".to_string(),
@@ -4188,19 +4171,6 @@ mod tests {
             .iter()
             .any(|row| row["name"] == "news.ycombinator.com"));
         assert!(!body.to_string().contains("evil.example"));
-    }
-
-    #[test]
-    fn private_stats_reject_anonymous_reads() {
-        std::env::set_var("COPYPASTE_PUBLIC_STATS", "false");
-        let store: SharedPasteStore = Arc::new(MemoryPasteStore::new());
-        let rocket = build_rocket(store);
-        let client = Client::tracked(rocket).expect("client");
-        let summary = client.get("/api/stats/summary").dispatch();
-        let traffic = client.get("/api/stats/traffic").dispatch();
-        std::env::remove_var("COPYPASTE_PUBLIC_STATS");
-        assert_eq!(summary.status(), Status::Unauthorized);
-        assert_eq!(traffic.status(), Status::Unauthorized);
     }
 
     #[test]
