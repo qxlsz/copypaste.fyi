@@ -41,28 +41,32 @@ pub fn render_paste_view(
     text: &str,
     bundle_html: Option<String>,
 ) -> String {
-    let rendered_body = match paste.format {
-        PasteFormat::PlainText => format_plain(text),
-        PasteFormat::Markdown => format_markdown(text),
-        PasteFormat::Json => format_json(text),
-        PasteFormat::Code
-        | PasteFormat::Javascript
-        | PasteFormat::Typescript
-        | PasteFormat::Python
-        | PasteFormat::Rust
-        | PasteFormat::Go
-        | PasteFormat::Cpp
-        | PasteFormat::Kotlin
-        | PasteFormat::Java
-        | PasteFormat::Csharp
-        | PasteFormat::Php
-        | PasteFormat::Ruby
-        | PasteFormat::Bash
-        | PasteFormat::Yaml
-        | PasteFormat::Sql
-        | PasteFormat::Swift
-        | PasteFormat::Html
-        | PasteFormat::Css => format_code(text),
+    let rendered_body = if paste.metadata.is_zero_knowledge {
+        r#"<p class="burn-note">This paste is end-to-end encrypted in the browser. Open the full link (including its <code>#zk=</code> fragment) in the web app to decrypt it locally.</p>"#.to_string()
+    } else {
+        match paste.format {
+            PasteFormat::PlainText => format_plain(text),
+            PasteFormat::Markdown => format_markdown(text),
+            PasteFormat::Json => format_json(text),
+            PasteFormat::Code
+            | PasteFormat::Javascript
+            | PasteFormat::Typescript
+            | PasteFormat::Python
+            | PasteFormat::Rust
+            | PasteFormat::Go
+            | PasteFormat::Cpp
+            | PasteFormat::Kotlin
+            | PasteFormat::Java
+            | PasteFormat::Csharp
+            | PasteFormat::Php
+            | PasteFormat::Ruby
+            | PasteFormat::Bash
+            | PasteFormat::Yaml
+            | PasteFormat::Sql
+            | PasteFormat::Swift
+            | PasteFormat::Html
+            | PasteFormat::Css => format_code(text),
+        }
     };
 
     let created = format_timestamp(paste.created_at);
@@ -71,16 +75,20 @@ pub fn render_paste_view(
         .map(format_timestamp)
         .unwrap_or_else(|| "No expiry".to_string());
 
-    let encryption = match paste.content {
-        StoredContent::Plain { .. } => "None".to_string(),
-        StoredContent::Encrypted { ref algorithm, .. }
-        | StoredContent::Stego { ref algorithm, .. } => match algorithm {
-            EncryptionAlgorithm::None => "None".to_string(),
-            EncryptionAlgorithm::Aes256Gcm => "AES-256-GCM".to_string(),
-            EncryptionAlgorithm::ChaCha20Poly1305 => "ChaCha20-Poly1305".to_string(),
-            EncryptionAlgorithm::XChaCha20Poly1305 => "XChaCha20-Poly1305".to_string(),
-            EncryptionAlgorithm::KyberHybridAes256Gcm => "Kyber Hybrid AES-256-GCM".to_string(),
-        },
+    let encryption = if paste.metadata.is_zero_knowledge {
+        "Zero-knowledge (client-side AES-256-GCM)".to_string()
+    } else {
+        match paste.content {
+            StoredContent::Plain { .. } => "None".to_string(),
+            StoredContent::Encrypted { ref algorithm, .. }
+            | StoredContent::Stego { ref algorithm, .. } => match algorithm {
+                EncryptionAlgorithm::None => "None".to_string(),
+                EncryptionAlgorithm::Aes256Gcm => "AES-256-GCM".to_string(),
+                EncryptionAlgorithm::ChaCha20Poly1305 => "ChaCha20-Poly1305".to_string(),
+                EncryptionAlgorithm::XChaCha20Poly1305 => "XChaCha20-Poly1305".to_string(),
+                EncryptionAlgorithm::KyberHybridAes256Gcm => "Kyber Hybrid AES-256-GCM".to_string(),
+            },
+        }
     };
 
     let burn_status = if paste.burn_after_reading {

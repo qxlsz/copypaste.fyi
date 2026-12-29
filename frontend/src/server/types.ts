@@ -35,6 +35,7 @@ export interface PasteViewResponse {
     requiresKey: boolean;
   };
   torAccessOnly: boolean;
+  zeroKnowledge?: boolean;
   timeLock?: {
     notBefore?: number | null;
     notAfter?: number | null;

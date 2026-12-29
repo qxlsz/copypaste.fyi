@@ -206,8 +206,12 @@ pub struct PasteMetadata {
     /// Never contains the plaintext token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revoke_token_hash: Option<String>,
-    /// Forward-compatible marker for client-side/zero-knowledge opaque envelopes.
-    #[serde(default, skip_serializing_if = "crate::bool_is_false")]
+    /// True when the stored body is a client-encrypted zero-knowledge envelope.
+    #[serde(
+        default,
+        alias = "zero_knowledge",
+        skip_serializing_if = "crate::bool_is_false"
+    )]
     pub is_zero_knowledge: bool,
     /// Optional semantic or MIME content type hint.
     #[serde(default, skip_serializing_if = "Option::is_none")]

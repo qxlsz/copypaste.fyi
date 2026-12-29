@@ -336,6 +336,69 @@
 .issue[role="alert"] {
   color: var(--color-danger);
 }
+.inline-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 5px;
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--color-accent);
+  background: color-mix(in srgb, var(--color-accent) 10%, transparent);
+}
+.inline-action:hover {
+  background: color-mix(in srgb, var(--color-accent) 18%, transparent);
+}
+.mode-switch {
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 7px;
+  background: var(--color-muted);
+  border: 1px solid var(--color-border);
+}
+.mode-switch button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 32px;
+  padding: 0 10px;
+  border-radius: 5px;
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--color-muted-foreground);
+  white-space: nowrap;
+}
+.mode-switch button[aria-pressed="true"] {
+  color: var(--color-accent);
+  background: var(--color-surface);
+  box-shadow: var(--shadow-soft);
+}
+.zk-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  white-space: nowrap;
+  font:
+    11px/1.4 ui-monospace,
+    Menlo,
+    monospace;
+  color: var(--color-accent);
+  background: color-mix(in srgb, var(--color-accent) 10%, transparent);
+  border: 1px solid color-mix(in srgb, var(--color-accent) 24%, transparent);
+}
+.result .danger-confirm {
+  background: var(--color-danger);
+  color: #ffffff;
+  font-weight: 600;
+}
+.result .danger-confirm:hover {
+  background: var(--color-danger);
+  filter: brightness(0.92);
+}
 .result input {
   background: var(--color-surface);
   border: 1px solid var(--color-border);

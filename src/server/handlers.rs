@@ -1,6 +1,9 @@
 use std::{collections::HashSet, path::PathBuf};
 
-use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine};
+use base64::{
+    engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD},
+    Engine,
+};
 use rocket::{
     catch, catchers,
     data::{Limits, ToByteUnit},
@@ -28,7 +31,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
-use rand::RngExt;
+use rand::{rngs::SysRng, RngExt, TryRng};
 
 use super::api_keys::{
     ApiKeyStoreOpenError, OwnerBearerToken, RateLimiter, RequireAdminAuth,
@@ -54,9 +57,10 @@ use super::models::{
     CreateApiKeyRequest, CreateApiKeyResponse, CreatePasteApiSchema, CreatePasteRequest,
     CreatePasteResponse, EncryptionRequest, FinalizePasteRequest, FinalizePasteResponse,
     ListApiKeysResponse, PasteEncryptionInfo, PasteTimeLockInfo, PasteViewQuery, PasteViewResponse,
-    PersistenceRequest, RevokeApiKeyResponse, StatsSummaryResponse, StegoRequest, TimeLockRequest,
-    UpdatePasteRequest, UpdatePasteResponse, UserPasteCountResponse, UserPasteListItem,
-    UserPasteListResponse, WebhookRequest, WorkspacePasteItem, WorkspacePasteListResponse,
+    PersistenceRequest, RevokeApiKeyResponse, RevokePasteResponse, StatsSummaryResponse,
+    StegoRequest, TimeLockRequest, UpdatePasteRequest, UpdatePasteResponse, UserPasteCountResponse,
+    UserPasteListItem, UserPasteListResponse, WebhookRequest, WorkspacePasteItem,
+    WorkspacePasteListResponse,
 };
 use super::rate_limit::{CreateRateLimit, PasteRateLimiter, ReadRateLimit};
 use super::telemetry::{
@@ -332,6 +336,8 @@ fn build_rocket_with_components_and_burst(
                 create,
                 create_api,
                 create_alias_api,
+                revoke_paste_api,
+                revoke_paste_post_api,
                 update_api,
                 finalize_api,
                 anchor_api,
@@ -423,6 +429,7 @@ pub async fn launch() -> Result<(), Box<dyn std::error::Error>> {
     paths(
         create,
         create_api,
+        revoke_paste_api,
         update_api,
         finalize_api,
         show_api,
@@ -445,6 +452,7 @@ pub async fn launch() -> Result<(), Box<dyn std::error::Error>> {
     components(schemas(
         CreatePasteApiSchema,
         CreatePasteResponse,
+        RevokePasteResponse,
         UpdatePasteRequest,
         UpdatePasteResponse,
         FinalizePasteRequest,
@@ -1664,6 +1672,24 @@ impl<'r> FromRequest<'r> for PasteKeyHeader {
     }
 }
 
+/// Optional `X-Revoke-Token` request header for sender-initiated paste revocation.
+/// Duplicate headers are ambiguous and fail closed.
+pub struct RevokeTokenHeader(pub Option<String>);
+
+#[rocket::async_trait]
+impl<'r> FromRequest<'r> for RevokeTokenHeader {
+    type Error = ();
+
+    async fn from_request(req: &'r Request<'_>) -> Outcome<Self, Self::Error> {
+        let mut values = req.headers().get("X-Revoke-Token");
+        match (values.next(), values.next()) {
+            (Some(value), None) => Outcome::Success(RevokeTokenHeader(Some(value.to_owned()))),
+            (None, None) => Outcome::Success(RevokeTokenHeader(None)),
+            _ => Outcome::Error((Status::BadRequest, ())),
+        }
+    }
+}
+
 // Rocket otherwise dispatches HEAD to GET and only then strips the body.
 #[rocket::head("/p/<_id>")]
 fn head_share(_id: &str) -> Status {
@@ -1940,6 +1966,16 @@ async fn show_api_core(
         }
     }
 
+    if paste.metadata.is_zero_knowledge && key.is_some() {
+        return Err((
+            Status::BadRequest,
+            Json(ApiError::new(
+                "zk_key_forbidden",
+                "Zero-knowledge pastes decrypt locally; never send keys to the server",
+            )),
+        ));
+    }
+
     if paste.burn_after_reading && matches!(intent, ReadIntent::Preview) {
         let code = if matches!(paste.content, StoredContent::Plain { .. }) {
             "read_once"
@@ -2084,6 +2120,7 @@ async fn show_api_core(
         encryption,
         tor_access_only: paste.metadata.tor_access_only,
         is_live: paste.is_live,
+        zero_knowledge: paste.metadata.is_zero_knowledge,
         time_lock,
     }))
 }
@@ -2468,6 +2505,10 @@ async fn show_html_core(
                 }
             }
 
+            if paste.metadata.is_zero_knowledge && key.is_some() {
+                return Err(Status::BadRequest);
+            }
+
             if paste.burn_after_reading && matches!(intent, ReadIntent::Preview) {
                 let encrypted = !matches!(paste.content, StoredContent::Plain { .. });
                 return Ok(html_page(
@@ -2810,6 +2851,190 @@ fn validate_encryption_request(
     Ok(())
 }
 
+const ZK_MIN_PBKDF2_ITERATIONS: u64 = 100_000;
+const ZK_MAX_PBKDF2_ITERATIONS: u64 = 2_000_000;
+
+/// Validate that a zero-knowledge paste body is a well-formed versioned opaque
+/// AES-256-GCM ciphertext envelope containing no plaintext keys or unknown fields.
+fn validate_zero_knowledge_envelope(raw: &str) -> Result<(), (Status, String)> {
+    let parsed: serde_json::Value = serde_json::from_str(raw).map_err(|_| {
+        (
+            Status::BadRequest,
+            "Zero-knowledge paste content must be a valid encrypted JSON envelope".to_string(),
+        )
+    })?;
+    let obj = parsed.as_object().ok_or_else(|| {
+        (
+            Status::BadRequest,
+            "Zero-knowledge envelope must be a JSON object".to_string(),
+        )
+    })?;
+
+    for field in obj.keys() {
+        if !matches!(
+            field.as_str(),
+            "v" | "alg" | "mode" | "iv" | "ct" | "kdf" | "iter" | "salt"
+        ) {
+            return Err((
+                Status::BadRequest,
+                "Zero-knowledge envelope contains unsupported fields".to_string(),
+            ));
+        }
+    }
+
+    if obj.get("v").and_then(|v| v.as_u64()) != Some(1) {
+        return Err((
+            Status::BadRequest,
+            "Unsupported zero-knowledge envelope version".to_string(),
+        ));
+    }
+    if obj.get("alg").and_then(|v| v.as_str()) != Some("AES-256-GCM") {
+        return Err((
+            Status::BadRequest,
+            "Unsupported zero-knowledge cipher algorithm".to_string(),
+        ));
+    }
+
+    let mode = obj.get("mode").and_then(|v| v.as_str()).ok_or_else(|| {
+        (
+            Status::BadRequest,
+            "Missing zero-knowledge envelope mode".to_string(),
+        )
+    })?;
+    if !matches!(mode, "fragment" | "fragment+passphrase") {
+        return Err((
+            Status::BadRequest,
+            "Unsupported zero-knowledge envelope mode".to_string(),
+        ));
+    }
+
+    let iv = obj
+        .get("iv")
+        .and_then(|v| v.as_str())
+        .and_then(|s| URL_SAFE_NO_PAD.decode(s).ok())
+        .ok_or_else(|| {
+            (
+                Status::BadRequest,
+                "Invalid zero-knowledge IV encoding".to_string(),
+            )
+        })?;
+    if iv.len() != 12 {
+        return Err((
+            Status::BadRequest,
+            "Zero-knowledge AES-256-GCM IV must be 12 bytes".to_string(),
+        ));
+    }
+
+    let ct = obj
+        .get("ct")
+        .and_then(|v| v.as_str())
+        .and_then(|s| URL_SAFE_NO_PAD.decode(s).ok())
+        .ok_or_else(|| {
+            (
+                Status::BadRequest,
+                "Invalid zero-knowledge ciphertext encoding".to_string(),
+            )
+        })?;
+    if ct.len() < 16 {
+        return Err((
+            Status::BadRequest,
+            "Zero-knowledge ciphertext is too short".to_string(),
+        ));
+    }
+
+    if mode == "fragment+passphrase" {
+        if obj.get("kdf").and_then(|v| v.as_str()) != Some("PBKDF2-SHA256") {
+            return Err((
+                Status::BadRequest,
+                "Unsupported zero-knowledge KDF".to_string(),
+            ));
+        }
+        let iter = obj.get("iter").and_then(|v| v.as_u64()).ok_or_else(|| {
+            (
+                Status::BadRequest,
+                "Missing zero-knowledge KDF iterations".to_string(),
+            )
+        })?;
+        if !(ZK_MIN_PBKDF2_ITERATIONS..=ZK_MAX_PBKDF2_ITERATIONS).contains(&iter) {
+            return Err((
+                Status::BadRequest,
+                "Zero-knowledge KDF iterations out of allowed range".to_string(),
+            ));
+        }
+        let salt = obj
+            .get("salt")
+            .and_then(|v| v.as_str())
+            .and_then(|s| URL_SAFE_NO_PAD.decode(s).ok())
+            .ok_or_else(|| {
+                (
+                    Status::BadRequest,
+                    "Invalid zero-knowledge KDF salt".to_string(),
+                )
+            })?;
+        if salt.len() != 16 {
+            return Err((
+                Status::BadRequest,
+                "Zero-knowledge KDF salt must be 16 bytes".to_string(),
+            ));
+        }
+    } else if obj.contains_key("kdf") || obj.contains_key("iter") || obj.contains_key("salt") {
+        return Err((
+            Status::BadRequest,
+            "Unexpected KDF parameters for fragment-only zero-knowledge envelope".to_string(),
+        ));
+    }
+
+    Ok(())
+}
+
+/// Generate a 256-bit OS-CSPRNG revocation secret and its SHA-256 hex digest.
+/// Only the digest is persisted alongside the paste; the raw token is returned once.
+fn generate_revoke_token() -> Result<(String, String), (Status, String)> {
+    let mut raw = [0u8; 32];
+    SysRng.try_fill_bytes(&mut raw).map_err(|_| {
+        (
+            Status::InternalServerError,
+            "Failed to generate revocation token".to_string(),
+        )
+    })?;
+    let token = URL_SAFE_NO_PAD.encode(raw);
+    let digest = hex::encode(Sha256::digest(token.as_bytes()));
+    Ok((token, digest))
+}
+
+/// Constant-time SHA-256 verification of the sender revocation token.
+fn verify_revoke_token(paste: &StoredPaste, token: &str) -> Result<(), (Status, Json<ApiError>)> {
+    let expected_hex = paste.metadata.revoke_token_hash.as_deref().ok_or_else(|| {
+        (
+            Status::Forbidden,
+            Json(ApiError::new(
+                "invalid_revoke_token",
+                "Invalid revocation token",
+            )),
+        )
+    })?;
+    let actual: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+    let mut expected_bytes = [0u8; 32];
+    let decoded = hex::decode(expected_hex).ok();
+    let valid_len = decoded.as_ref().is_some_and(|bytes| bytes.len() == 32);
+    if let Some(bytes) = decoded.as_deref() {
+        if bytes.len() == 32 {
+            expected_bytes.copy_from_slice(bytes);
+        }
+    }
+    if valid_len && bool::from(actual.ct_eq(&expected_bytes)) {
+        Ok(())
+    } else {
+        Err((
+            Status::Forbidden,
+            Json(ApiError::new(
+                "invalid_revoke_token",
+                "Invalid revocation token",
+            )),
+        ))
+    }
+}
+
 async fn resolve_content(
     text: String,
     encryption: Option<&super::models::EncryptionRequest>,
@@ -2951,13 +3176,32 @@ async fn create_paste_internal(
         .map(persistence_locator_from_request)
         .transpose()?;
 
+    if body.zero_knowledge {
+        if body
+            .encryption
+            .as_ref()
+            .is_some_and(|enc| enc.algorithm != EncryptionAlgorithm::None)
+        {
+            return Err((
+                Status::BadRequest,
+                "Zero-knowledge pastes cannot also use server-side encryption".into(),
+            ));
+        }
+        validate_zero_knowledge_envelope(&body.content)?;
+    }
+
     // Resolve content (handle encryption). Move the content buffer out of the
     // request so the plain-text path avoids cloning up to 10 MiB.
     let content_text = std::mem::take(&mut body.content);
-    let content = resolve_content(content_text, body.encryption.as_ref()).await?;
+    let content = if body.zero_knowledge {
+        StoredContent::Plain { text: content_text }
+    } else {
+        resolve_content(content_text, body.encryption.as_ref()).await?
+    };
 
     // Build metadata
     let mut metadata = PasteMetadata::default();
+    metadata.is_zero_knowledge = body.zero_knowledge;
 
     // Handle attestation
     if let Some(attestation_req) = &body.attestation {
@@ -3088,10 +3332,22 @@ async fn create_paste_internal(
         (false, None, None)
     };
 
+    // Generate high-entropy sender revocation receipt (store only SHA-256 digest).
+    let (revoke_token, revoke_token_hash) = generate_revoke_token()?;
+    metadata.revoke_token_hash = Some(revoke_token_hash);
+
+    // Zero-knowledge pastes force generic format metadata on the server so
+    // language/content type is never exposed outside the encrypted payload.
+    let stored_format = if body.zero_knowledge {
+        PasteFormat::PlainText
+    } else {
+        body.format.unwrap_or(PasteFormat::PlainText)
+    };
+
     // Create the paste
     let paste = StoredPaste {
         content,
-        format: body.format.unwrap_or(PasteFormat::PlainText),
+        format: stored_format,
         created_at,
         expires_at,
         burn_after_reading: body.burn_after_reading,
@@ -3131,7 +3387,99 @@ async fn create_paste_internal(
         short_url,
         token: plaintext_token,
         is_live,
+        revoke_token: Some(revoke_token),
+        zero_knowledge: body.zero_knowledge,
     })
+}
+
+#[utoipa::path(
+    delete,
+    path = "/api/pastes/{id}",
+    params(
+        ("id" = String, Path, description = "Paste identifier"),
+        ("X-Revoke-Token" = String, Header, description = "One-time revocation secret issued when the paste was created"),
+    ),
+    responses(
+        (status = 200, description = "Paste permanently revoked", body = RevokePasteResponse),
+        (status = 403, description = "Missing or invalid revocation token", body = ApiError),
+        (status = 404, description = "Paste not found, already revoked, or expired", body = ApiError),
+        (status = 429, description = "Rate limit exceeded"),
+        (status = 503, description = "Deletion could not be confirmed", body = ApiError),
+    )
+)]
+#[delete("/api/pastes/<id>")]
+async fn revoke_paste_api(
+    _rate: CreateRateLimit,
+    store: &State<SharedPasteStore>,
+    blocked: &State<BlockedPasteIds>,
+    id: String,
+    token_header: RevokeTokenHeader,
+) -> Result<Json<RevokePasteResponse>, (Status, Json<ApiError>)> {
+    revoke_paste_core(store, blocked, id, token_header).await
+}
+
+#[post("/api/pastes/<id>/revoke")]
+async fn revoke_paste_post_api(
+    _rate: CreateRateLimit,
+    store: &State<SharedPasteStore>,
+    blocked: &State<BlockedPasteIds>,
+    id: String,
+    token_header: RevokeTokenHeader,
+) -> Result<Json<RevokePasteResponse>, (Status, Json<ApiError>)> {
+    revoke_paste_core(store, blocked, id, token_header).await
+}
+
+async fn revoke_paste_core(
+    store: &State<SharedPasteStore>,
+    blocked: &State<BlockedPasteIds>,
+    id: String,
+    token_header: RevokeTokenHeader,
+) -> Result<Json<RevokePasteResponse>, (Status, Json<ApiError>)> {
+    let token = token_header
+        .0
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            (
+                Status::Forbidden,
+                Json(ApiError::new(
+                    "revoke_token_required",
+                    "Revocation token required (X-Revoke-Token)",
+                )),
+            )
+        })?;
+
+    if !is_valid_paste_id(&id) || request_or_canonical_blocked(blocked, store, &id).await {
+        return Err(public_paste_absence());
+    }
+
+    let paste = match store.get_paste(&id).await {
+        Ok(paste) => paste,
+        Err(PasteError::NotFound(_) | PasteError::Expired(_)) => {
+            return Err(public_paste_absence());
+        }
+        Err(PasteError::Persistence(_)) => {
+            return Err(to_api_err(
+                Status::ServiceUnavailable,
+                "Paste storage is temporarily unavailable".to_string(),
+            ));
+        }
+    };
+
+    verify_revoke_token(&paste, token)?;
+
+    match store.delete_paste(&id).await {
+        Ok(true) => Ok(Json(RevokePasteResponse { id, revoked: true })),
+        Ok(false) => Err(public_paste_absence()),
+        Err(_) => Err((
+            Status::ServiceUnavailable,
+            Json(ApiError::new(
+                "delete_failed",
+                "Revocation could not be confirmed; try again later",
+            )),
+        )),
+    }
 }
 
 #[post("/api/pastes/<id>/alias")]
@@ -3178,10 +3526,10 @@ async fn create_alias_api(
     if !is_valid_paste_id(id) || request_or_canonical_blocked(blocked, store, id).await {
         return Err(public_paste_absence().into());
     }
-    match store.get_paste(id).await {
-        Ok(_) => {}
+    let paste = match store.get_paste(id).await {
+        Ok(paste) => paste,
         Err(_) => return Err(public_paste_absence().into()),
-    }
+    };
     let related = store.resolve_related_ids(id).await;
     let root = related.first().cloned().unwrap_or_else(|| id.to_string());
     let alias = store.add_alias(&root).await.map_err(|err| {
@@ -3207,6 +3555,8 @@ async fn create_alias_api(
         short_url: Some(path),
         token: None,
         is_live: false,
+        revoke_token: None,
+        zero_knowledge: paste.metadata.is_zero_knowledge,
     }))
 }
 

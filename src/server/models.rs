@@ -31,6 +31,18 @@ pub struct CreatePasteResponse {
     pub token: Option<String>,
     #[serde(default)]
     pub is_live: bool,
+    /// One-time revocation secret — returned once at creation. Only its SHA-256 digest is stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoke_token: Option<String>,
+    #[serde(default, skip_serializing_if = "crate::bool_is_false")]
+    pub zero_knowledge: bool,
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RevokePasteResponse {
+    pub id: String,
+    pub revoked: bool,
 }
 
 #[derive(Serialize, Deserialize, Default, ToSchema)]
@@ -69,6 +81,8 @@ pub struct PasteViewResponse {
     pub tor_access_only: bool,
     #[serde(default)]
     pub is_live: bool,
+    #[serde(default)]
+    pub zero_knowledge: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time_lock: Option<PasteTimeLockInfo>,
 }
@@ -210,6 +224,9 @@ pub struct CreatePasteRequest {
     /// Optional 10-character alias. Canonical id stays long.
     #[serde(default)]
     pub short_link: bool,
+    /// When `true`, `content` is an opaque client-encrypted zero-knowledge envelope.
+    #[serde(default)]
+    pub zero_knowledge: bool,
 }
 
 /// Hardened public create schema. Disabled legacy feature fields remain in the
@@ -230,6 +247,8 @@ pub struct CreatePasteApiSchema {
     pub live: Option<bool>,
     /// Request an optional shortUrl alias alongside the canonical shareableUrl.
     pub short_link: Option<bool>,
+    /// True when `content` is an opaque client-side zero-knowledge encrypted envelope.
+    pub zero_knowledge: Option<bool>,
 }
 
 /// Request body for `PUT /api/pastes/{id}` (update live paste content).

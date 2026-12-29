@@ -1,6 +1,7 @@
 import type {
   CreatePastePayload,
   CreatePasteResponse,
+  RevokePasteResponse,
   StatsSummary,
   AuthChallengeResponse,
   UserPasteListResponse,
@@ -203,6 +204,23 @@ export const createPasteAlias = async (id: string): Promise<CreatePasteResponse>
   return jsonFetch<CreatePasteResponse>(`${API_BASE}/pastes/${id}/alias`, {
     method: "POST",
     body: "{}",
+  });
+};
+
+export const revokePaste = async (
+  id: string,
+  revokeToken: string,
+): Promise<RevokePasteResponse> => {
+  if (!/^[A-Za-z0-9_-]+$/u.test(id)) {
+    throw new Error("Invalid paste id");
+  }
+  if (!revokeToken.trim()) {
+    throw new Error("Missing revocation token");
+  }
+  const url = `${API_BASE}/pastes/${encodeURIComponent(id)}`;
+  return jsonFetch<RevokePasteResponse>(url, {
+    ...guardedApiHeaderOptions(url, { "X-Revoke-Token": revokeToken }),
+    method: "DELETE",
   });
 };
 

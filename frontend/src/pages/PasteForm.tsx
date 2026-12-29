@@ -18,16 +18,22 @@ import {
   Link2,
   Lock,
   QrCode,
+  RotateCcw,
   ScrollText,
   Share2,
+  ShieldCheck,
+  ShieldOff,
+  Trash2,
 } from "lucide-react";
 
-import { ApiError, createPaste, createPasteAlias } from "../api/client";
+import { ApiError, createPaste, createPasteAlias, revokePaste } from "../api/client";
 import type { CreatePastePayload, EncryptionAlgorithm, PasteFormat } from "../api/types";
 import { MonacoEditor } from "../components/editor/MonacoEditor";
 import AgentWorkspace from "../components/AgentWorkspace";
 import { AgentHandoff } from "../components/AgentHandoff";
 import { useHotkeys } from "../hooks/useHotkeys";
+import { buildZkShareUrl, encryptZeroKnowledge } from "../crypto/zk";
+import { detectSecrets, redactSecrets } from "../utils/redact";
 import {
   buildPasteShareUrl,
   generateEncryptionKey,
@@ -42,7 +48,6 @@ import {
 import { whisperNote, sharePayload, tryShare } from "../lib/whisper";
 
 import { sniffFormatFromText } from "../lib/sniffFormat";
-import { looksPrivate } from "../lib/privateDraft";
 import { incomingShareText, withoutShareFields } from "../lib/shareIncoming";
 import {
   MAX_PASTE_BYTES,
@@ -118,6 +123,13 @@ interface ForkState {
   format?: unknown;
 }
 
+type EncryptionMode = "none" | "zero_knowledge" | "server_side";
+
+interface RevokeReceipt {
+  id: string;
+  token: string;
+}
+
 const isPasteFormat = (value: unknown): value is PasteFormat =>
   typeof value === "string" && formatOptions.some((option) => option.value === value);
 
@@ -153,8 +165,10 @@ export const PasteFormPage = () => {
     () => !isPasteFormat((location.state as ForkState | null)?.format),
   );
   const [retentionMinutes, setRetentionMinutes] = useState<number>(1440);
+  const [encryptionMode, setEncryptionMode] = useState<EncryptionMode>("none");
   const [encryption, setEncryption] = useState<EncryptionAlgorithm>("none");
   const [encryptionKey, setEncryptionKey] = useState("");
+  const [zkPassphrase, setZkPassphrase] = useState("");
   const [writeCredential, setWriteCredential] = useState(() => {
     if (typeof window === "undefined") return "";
     return sessionStorage.getItem("copypaste.write-token") ?? "";
@@ -172,6 +186,15 @@ export const PasteFormPage = () => {
   const [qrDataUrl, setQrDataUrl] = useState<string | null>(null);
   const [pasteEncryption, setPasteEncryption] = useState<EncryptionAlgorithm>("none");
   const [pasteEncryptionKey, setPasteEncryptionKey] = useState("");
+  const [pasteZeroKnowledge, setPasteZeroKnowledge] = useState(false);
+  const [pasteZkPassphraseUsed, setPasteZkPassphraseUsed] = useState(false);
+  const [pasteZkKey, setPasteZkKey] = useState("");
+  const [revokeReceipt, setRevokeReceipt] = useState<RevokeReceipt | null>(null);
+  const [confirmingRevoke, setConfirmingRevoke] = useState(false);
+  const [isRevoking, setIsRevoking] = useState(false);
+  const [revoked, setRevoked] = useState(false);
+  const [preRedactionDraft, setPreRedactionDraft] = useState<string | null>(null);
+  const [lastRedactedCount, setLastRedactedCount] = useState(0);
   const [showWriteToken, setShowWriteToken] = useState(false);
   const [optionsOpen, setOptionsOpen] = useState(false);
   const formRef = useRef<HTMLFormElement>(null);
@@ -194,12 +217,29 @@ export const PasteFormPage = () => {
 
   useEffect(() => () => window.clearTimeout(idleRef.current), []);
 
+  // Keep revocation receipts and ZK fragment keys strictly in volatile memory.
+  useEffect(() => {
+    const clearSecrets = () => {
+      setRevokeReceipt(null);
+      setPasteZkKey("");
+      setPasteEncryptionKey("");
+    };
+    window.addEventListener("pagehide", clearSecrets);
+    return () => {
+      window.removeEventListener("pagehide", clearSecrets);
+    };
+  }, []);
+
   // Only typing may defer rendering. Replacements must cancel any earlier edit.
-  const updateContent = (next: string, defer = false) => {
+  const updateContent = (next: string, defer = false, preserveUndo = false) => {
     window.clearTimeout(idleRef.current);
     setIssue("");
     setNotice("");
     setReview(null);
+    if (!preserveUndo) {
+      setPreRedactionDraft(null);
+      setLastRedactedCount(0);
+    }
     contentRef.current = next;
     if (defer) {
       idleRef.current = window.setTimeout(() => setContent(next), 200);
@@ -214,11 +254,41 @@ export const PasteFormPage = () => {
 
   // Preserve the last detected format when the next edit has no clear match.
   const stats = useMemo(() => composerStats(content), [content]);
+  const liveSecrets = useMemo(
+    () => (stats.bytes <= MAX_PASTE_BYTES ? detectSecrets(content) : []),
+    [content, stats.bytes],
+  );
+  const reviewSecrets = useMemo(() => (review ? detectSecrets(review) : []), [review]);
+  const reviewSecretLabels = useMemo(
+    () => Array.from(new Set(reviewSecrets.map((match) => match.label))).slice(0, 3),
+    [reviewSecrets],
+  );
   const sniffedFormat = useMemo(
     () => (autoFormat && stats.bytes <= MAX_PASTE_BYTES ? sniffFormatFromText(content) : null),
     [autoFormat, content, stats.bytes],
   );
   if (sniffedFormat && sniffedFormat !== format) setFormat(sniffedFormat);
+
+  const handleRedactSecrets = () => {
+    const live = contentRef.current;
+    const result = redactSecrets(live);
+    if (result.count === 0) return;
+    setPreRedactionDraft(live);
+    setLastRedactedCount(result.count);
+    updateContent(result.redacted, false, true);
+    setNotice(`Redacted ${result.count} secret${result.count === 1 ? "" : "s"}`);
+    focusEditor();
+  };
+
+  const handleUndoRedaction = () => {
+    if (preRedactionDraft === null) return;
+    const restored = preRedactionDraft;
+    setPreRedactionDraft(null);
+    setLastRedactedCount(0);
+    updateContent(restored);
+    setNotice("Redaction undone");
+    focusEditor();
+  };
 
   const importText = async (file?: File) => {
     const previous = contentRef.current;
@@ -261,14 +331,43 @@ export const PasteFormPage = () => {
     mutationFn: async () => {
       const live = submitting.current;
       if (live === null) throw new Error("Missing draft.");
+      const resolvedFormat =
+        autoFormat && live !== content ? (sniffFormatFromText(live) ?? format) : format;
+
+      if (encryptionMode === "zero_knowledge") {
+        const passphrase = zkPassphrase.trim() ? zkPassphrase : undefined;
+        const encrypted = await encryptZeroKnowledge(live, resolvedFormat, { passphrase });
+        if (utf8Bytes(encrypted.envelope) > MAX_PASTE_BYTES) {
+          throw new ApiError("Encrypted paste exceeds 1 MiB. Shorten your draft slightly.", 413);
+        }
+        const payload: CreatePastePayload = {
+          content: encrypted.envelope,
+          format: "plain_text",
+          retention_minutes: retentionMinutes ? Number(retentionMinutes) : undefined,
+          burn_after_reading: burnAfterReading || undefined,
+          zero_knowledge: true,
+        };
+        const result = await createPaste(payload, {
+          sessionToken: token,
+          writeCredential: writeCredential.trim() || undefined,
+        });
+        return {
+          ...result,
+          shareableUrl: buildZkShareUrl(result.shareableUrl, encrypted.key, window.location.origin),
+          zkKey: encrypted.key,
+          zkPassphraseUsed: Boolean(passphrase),
+          modeUsed: "zero_knowledge" as const,
+        };
+      }
+
       const payload: CreatePastePayload = {
         content: live,
-        format: autoFormat && live !== content ? (sniffFormatFromText(live) ?? format) : format,
+        format: resolvedFormat,
         retention_minutes: retentionMinutes ? Number(retentionMinutes) : undefined,
         burn_after_reading: burnAfterReading || undefined,
       };
 
-      if (encryption !== "none") {
+      if (encryptionMode === "server_side" && encryption !== "none") {
         payload.encryption = {
           algorithm: encryption,
           key: encryptionKey,
@@ -282,28 +381,45 @@ export const PasteFormPage = () => {
       return {
         ...result,
         shareableUrl: buildPasteShareUrl(result.shareableUrl, "", window.location.origin),
+        zkKey: "",
+        zkPassphraseUsed: false,
+        modeUsed: encryptionMode,
       };
     },
     onSuccess: (result) => {
       submitting.current = null;
-      const usedEncryption = encryption;
-      const usedEncryptionKey = encryption === "none" ? "" : encryptionKey;
+      const usedServerEncryption =
+        result.modeUsed === "server_side" ? encryption : ("none" as EncryptionAlgorithm);
+      const usedServerKey = usedServerEncryption === "none" ? "" : encryptionKey;
+      const usedZk = result.modeUsed === "zero_knowledge";
       try {
         navigator.vibrate?.(16);
       } catch {
         /* ignore */
       }
-      setPasteEncryption(usedEncryption);
-      setPasteEncryptionKey(usedEncryptionKey);
+      setPasteEncryption(usedServerEncryption);
+      setPasteEncryptionKey(usedServerKey);
+      setPasteZeroKnowledge(usedZk);
+      setPasteZkPassphraseUsed(result.zkPassphraseUsed);
+      setPasteZkKey(result.zkKey);
+      setRevokeReceipt(
+        result.revokeToken ? { id: result.id, token: result.revokeToken } : null,
+      );
+      setConfirmingRevoke(false);
+      setRevoked(false);
       updateContent("");
       setShareLink(result.shareableUrl);
       setCreatedPasteId(result.id);
       setShortShareUrl(result.shortUrl ?? null);
-      // Only plain links auto-copy. Receipts and keys require a separate gesture.
-      if (usedEncryption === "none") void copyLink(result.shareableUrl, false);
+      // Only plain links auto-copy. Receipts, separate keys, and passphrase ZK require a gesture.
+      if (usedServerEncryption === "none" && !result.zkPassphraseUsed) {
+        void copyLink(result.shareableUrl, false);
+      }
       setEncryptionKey("");
-      if (usedEncryption !== "none") {
+      setZkPassphrase("");
+      if (usedServerEncryption !== "none" || usedZk) {
         setEncryption("none");
+        setEncryptionMode("none");
       }
     },
     onError: (error: unknown) => {
@@ -323,6 +439,10 @@ export const PasteFormPage = () => {
         setIssue("This server requires a write token.");
         return;
       }
+      if (error instanceof ApiError && error.status === 413) {
+        setIssue(error.message);
+        return;
+      }
       setIssue("Could not create the paste. Check your connection and try again.");
     },
   });
@@ -338,7 +458,7 @@ export const PasteFormPage = () => {
       focusEditor();
       return;
     }
-    if (encryption !== "none") {
+    if (encryptionMode === "server_side" && encryption !== "none") {
       const encryptionKeyError = validateEncryptionKey(encryptionKey);
       if (encryptionKeyError) {
         setOptionsOpen(true);
@@ -352,7 +472,11 @@ export const PasteFormPage = () => {
       });
       return;
     }
-    if (encryption === "none" && !(confirmed && review === live) && looksPrivate(live)) {
+    if (
+      encryptionMode === "none" &&
+      !(confirmed && review === live) &&
+      detectSecrets(live).length > 0
+    ) {
       setOptionsOpen(false);
       setReview(live);
       return;
@@ -373,7 +497,9 @@ export const PasteFormPage = () => {
   useHotkeys({ shortcut: "meta+enter", handler: submitForm, enabled: !agents });
   useHotkeys({ shortcut: "ctrl+enter", handler: submitForm, enabled: !agents });
 
-  const requiresKey = encryption !== "none";
+  const isEncrypted = encryptionMode !== "none";
+  const isZkMode = encryptionMode === "zero_knowledge";
+  const isServerEncrypted = encryptionMode === "server_side";
 
   const createSecureEncryptionKey = () => {
     try {
@@ -388,6 +514,7 @@ export const PasteFormPage = () => {
     const key = createSecureEncryptionKey();
     if (!key) return;
     setEncryptionKey(key);
+    setEncryptionMode("server_side");
     if (encryption === "none") {
       setOptionsOpen(true);
       setEncryption("aes256_gcm");
@@ -397,18 +524,33 @@ export const PasteFormPage = () => {
     });
   };
 
-  const toggleEncryption = () => {
-    if (encryption === "none") {
-      setOptionsOpen(true);
-      setEncryption("aes256_gcm");
+  const selectEncryptionMode = (nextMode: Exclude<EncryptionMode, "none">) => {
+    setEncryptionMode(nextMode);
+    if (nextMode === "zero_knowledge") {
+      setEncryption("none");
+      setEncryptionKey("");
+    } else {
+      setZkPassphrase("");
+      if (encryption === "none") setEncryption("aes256_gcm");
       if (!encryptionKey) {
         const key = createSecureEncryptionKey();
         if (key) setEncryptionKey(key);
       }
+    }
+  };
+
+  const toggleEncryption = () => {
+    if (encryptionMode === "none") {
+      setOptionsOpen(true);
+      setEncryptionMode("zero_knowledge");
+      setEncryption("none");
+      setEncryptionKey("");
       return;
     }
+    setEncryptionMode("none");
     setEncryption("none");
     setEncryptionKey("");
+    setZkPassphrase("");
   };
 
   useEffect(() => {
@@ -418,25 +560,72 @@ export const PasteFormPage = () => {
   const shortShareLink = useMemo(() => {
     if (!shortShareUrl) return null;
     try {
-      return buildPasteShareUrl(shortShareUrl, "", window.location.origin);
+      return pasteZeroKnowledge && pasteZkKey
+        ? buildZkShareUrl(shortShareUrl, pasteZkKey, window.location.origin)
+        : buildPasteShareUrl(shortShareUrl, "", window.location.origin);
     } catch {
       return null;
     }
-  }, [shortShareUrl]);
+  }, [shortShareUrl, pasteZeroKnowledge, pasteZkKey]);
 
   const handleMintShortLink = async () => {
     if (!createdPasteId || shortShareLink) return;
     try {
       setIsMintingShort(true);
       const minted = await createPasteAlias(createdPasteId);
-      setShortShareUrl(
-        buildPasteShareUrl(minted.shortUrl ?? minted.shareableUrl, "", window.location.origin),
-      );
+      setShortShareUrl(minted.shortUrl ?? minted.shareableUrl);
       toast.success("Short link ready");
     } catch {
       toast.error("Unable to mint a short link.");
     } finally {
       setIsMintingShort(false);
+    }
+  };
+
+  const handleCopyRevokeReceipt = async () => {
+    if (!revokeReceipt) return;
+    setCopyStatus("");
+    try {
+      const receipt = JSON.stringify({
+        id: revokeReceipt.id,
+        revokeToken: revokeReceipt.token,
+        method: "DELETE",
+        path: `/api/pastes/${revokeReceipt.id}`,
+        header: "X-Revoke-Token",
+      });
+      await navigator.clipboard.writeText(receipt);
+      setIssue("");
+      setCopyStatus("Revoke receipt copied. Keep it private.");
+    } catch {
+      toast.error("Unable to copy revoke receipt.");
+    }
+  };
+
+  const handleConfirmRevoke = async () => {
+    if (!revokeReceipt || isRevoking) return;
+    setIsRevoking(true);
+    setIssue("");
+    try {
+      await revokePaste(revokeReceipt.id, revokeReceipt.token);
+      setRevoked(true);
+      setRevokeReceipt(null);
+      setConfirmingRevoke(false);
+      setPasteZkKey("");
+      setPasteEncryptionKey("");
+      setShowQr(false);
+      setQrDataUrl(null);
+      setCopyStatus("Link permanently revoked");
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) {
+        setRevoked(true);
+        setRevokeReceipt(null);
+        setConfirmingRevoke(false);
+        setCopyStatus("Link was already destroyed");
+      } else {
+        setIssue("Could not revoke the link right now. Check your connection and try again.");
+      }
+    } finally {
+      setIsRevoking(false);
     }
   };
 
@@ -502,8 +691,11 @@ export const PasteFormPage = () => {
       setIsSavingImage(true);
       const blob = await renderShareImage(urlToShare, shareImageColorsFromDocument(), {
         burn: burnAfterReading,
-        encryptionLabel:
-          pasteEncryption !== "none" ? encryptionChipLabel[pasteEncryption] : undefined,
+        encryptionLabel: pasteZeroKnowledge
+          ? "zero-knowledge"
+          : pasteEncryption !== "none"
+            ? encryptionChipLabel[pasteEncryption]
+            : undefined,
       });
       const file = new File([blob], `copypaste-${pasteIdFromShareUrl(urlToShare)}.png`, {
         type: "image/png",
@@ -539,9 +731,18 @@ export const PasteFormPage = () => {
   const newPaste = () => {
     submitting.current = null;
     setShareLink(null);
+    setShortShareUrl(null);
+    setCreatedPasteId(null);
     setCopyStatus("");
     setIssue("");
+    setPasteEncryption("none");
     setPasteEncryptionKey("");
+    setPasteZeroKnowledge(false);
+    setPasteZkPassphraseUsed(false);
+    setPasteZkKey("");
+    setRevokeReceipt(null);
+    setConfirmingRevoke(false);
+    setRevoked(false);
     setAgentMode(false);
     setOptionsOpen(false);
     setShowQr(false);
@@ -550,10 +751,12 @@ export const PasteFormPage = () => {
 
   const composeForAgent = () => {
     if (mutation.isPending) return;
-    if (!requiresKey) {
+    if (!isServerEncrypted) {
       const key = createSecureEncryptionKey();
       if (!key) return;
       if (shareLink) newPaste();
+      setZkPassphrase("");
+      setEncryptionMode("server_side");
       setEncryptionKey(key);
       setEncryption("aes256_gcm");
     } else if (validateEncryptionKey(encryptionKey)) {
@@ -589,186 +792,282 @@ export const PasteFormPage = () => {
       {shareLink ? (
         <section
           className="flex min-h-0 flex-1 flex-col items-center overflow-y-auto py-6 pb-[max(1.5rem,env(safe-area-inset-bottom))] sm:px-5 sm:py-10"
-          aria-label="Paste created"
+          aria-label={revoked ? "Paste revoked" : "Paste created"}
         >
-          <div className="result my-auto w-full max-w-2xl space-y-4">
-            <div className="space-y-2">
-              <p className="inline-flex items-center gap-2 text-sm font-medium text-success">
-                <Check className="h-4 w-4" aria-hidden="true" />
-                <span role="status">{copyStatus || "Paste created"}</span>
-              </p>
-              <h1
-                tabIndex={-1}
-                ref={resultHeading}
-                className="text-2xl font-semibold tracking-tight outline-none"
-              >
-                {agentMode ? "Agent receipt ready" : "Your link is ready"}
-              </h1>
-              <p className="text-sm leading-relaxed text-muted-foreground">
-                {pasteEncryptionKey
-                  ? "This link needs a separate key. Save the key or receipt before leaving."
-                  : "Anyone with the link can read this unlisted paste."}
-                {burnAfterReading
-                  ? " The first successful read uses the link."
-                  : " Expires in " +
-                    retentionOptions
-                      .find((item) => item.value === retentionMinutes)
-                      ?.label.replace(" (default)", "") +
-                    "."}
-              </p>
-            </div>
-            {agentMode && (
-              <AgentHandoff
-                primary
-                url={shareLink}
-                secret={pasteEncryptionKey}
-                algorithm={pasteEncryption}
-                burn={burnAfterReading}
-              />
-            )}
-            {issue && (
-              <p role="alert" className="text-danger">
-                {issue}
-              </p>
-            )}
-            <div className="flex flex-col gap-2 sm:flex-row">
-              <input
-                id="share-url"
-                type="text"
-                readOnly
-                aria-label="Share link"
-                value={shareLink}
-                onFocus={(event) => event.target.select()}
-                className={`${inputClasses} min-h-12 font-mono text-xs sm:min-h-11`}
-              />
-              <button
-                type="button"
-                onClick={() => void copyLink(shareLink)}
-                disabled={isCopying}
-                className={agentMode ? "tool" : "primary"}
-                aria-label="Copy link"
-              >
-                <Copy className="h-4 w-4" aria-hidden="true" />
-                {isCopying ? "Copying" : "Copy link"}
-              </button>
-            </div>
-            <div className="flex flex-wrap items-end gap-2">
-              {pasteEncryptionKey && (
-                <button className="tool" type="button" onClick={handleCopyKey}>
-                  <KeyRound />
-                  Copy encryption key
-                </button>
-              )}
-              {shortShareLink ? (
-                <div className="space-y-1 flex-1 min-w-48">
-                  <label htmlFor="short-share-url" className="text-xs text-muted-foreground">
-                    Short link
-                  </label>
-                  <input
-                    id="short-share-url"
-                    readOnly
-                    aria-label="Short link"
-                    value={shortShareLink}
-                    onFocus={(event) => event.target.select()}
-                    className={`${inputClasses} min-h-12 font-mono text-xs sm:min-h-11`}
-                  />
-                </div>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => void handleMintShortLink()}
-                  disabled={isMintingShort || !createdPasteId}
-                  className="inline-flex h-12 items-center justify-center gap-2 rounded-md bg-muted px-3 text-sm text-text disabled:opacity-60 sm:h-11"
+          {revoked ? (
+            <div className="result my-auto w-full max-w-md space-y-5">
+              <div className="space-y-2">
+                <p className="inline-flex items-center gap-2 text-sm font-medium text-danger">
+                  <ShieldOff className="h-4 w-4" aria-hidden="true" />
+                  <span role="status">{copyStatus || "Link revoked"}</span>
+                </p>
+                <h1
+                  tabIndex={-1}
+                  ref={resultHeading}
+                  className="text-2xl font-semibold tracking-tight outline-none"
                 >
-                  <Link2 className="h-4 w-4" aria-hidden="true" />
-                  {isMintingShort ? "Making short link…" : "Make short link"}
-                </button>
-              )}
-            </div>
-            <div className="grid grid-cols-4 gap-2 sm:flex sm:flex-wrap share-actions">
-              <button
-                type="button"
-                onClick={handleShareLink}
-                disabled={sharing || isSavingImage}
-                className="inline-flex h-12 items-center justify-center gap-2 rounded-md bg-muted px-3 text-sm text-text sm:h-11"
-                aria-label="Share link"
-              >
-                <Share2 className="h-4 w-4" aria-hidden="true" />
-                Share
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setQrDataUrl(null);
-                  setShowQr((open) => !open);
-                }}
-                aria-pressed={showQr}
-                className={`inline-flex h-12 items-center justify-center gap-2 rounded-md px-3 text-sm sm:h-11 ${
-                  showQr ? "bg-text text-background" : "bg-muted text-text"
-                }`}
-                aria-label={showQr ? "Hide QR code" : "Show QR code"}
-              >
-                <QrCode className="h-4 w-4" aria-hidden="true" />
-                QR
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleSaveImage()}
-                disabled={isSavingImage || sharing}
-                className="inline-flex h-12 items-center justify-center gap-2 rounded-md bg-muted px-3 text-sm text-text disabled:opacity-60 sm:h-11"
-                aria-label={isSavingImage ? "Saving share image…" : "Save share image"}
-              >
-                <ImageDown className="h-4 w-4" aria-hidden="true" />
-                {isSavingImage ? "Saving" : "Image"}
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleCopyWhisper()}
-                disabled={isCopying}
-                className="inline-flex h-12 items-center justify-center gap-2 rounded-md bg-muted px-3 text-sm text-text disabled:opacity-60 sm:h-11"
-                aria-label="Copy a share note"
-              >
-                <ScrollText className="h-4 w-4" aria-hidden="true" />
-                Note
-              </button>
-            </div>
-            {showQr && qrDataUrl && (
-              <div className="w-fit rounded-lg bg-surface p-2 shadow-soft">
-                <img
-                  src={qrDataUrl}
-                  alt="QR code for the paste share link"
-                  width={160}
-                  height={160}
-                  className="block h-40 w-40 rounded-md"
-                />
+                  Paste destroyed
+                </h1>
+                <p className="text-sm leading-relaxed text-muted-foreground">
+                  This paste and any short aliases have been permanently deleted. Opening the link
+                  now returns 404.
+                </p>
               </div>
-            )}
-            {!agentMode && (
-              <AgentHandoff
-                url={shareLink}
-                secret={pasteEncryptionKey}
-                algorithm={pasteEncryption}
-                burn={burnAfterReading}
-              />
-            )}
-            <div className="flex gap-2 border-t border-border pt-4">
-              <button
-                type="button"
-                onClick={newPaste}
-                className="inline-flex h-12 flex-1 items-center justify-center rounded-md bg-muted text-sm font-medium sm:h-11"
-              >
+              <button type="button" onClick={newPaste} className="primary w-full sm:w-auto">
                 New paste
               </button>
-              <a
-                href={shareLink}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex h-12 flex-1 items-center justify-center rounded-md text-sm font-medium text-muted-foreground hover:bg-muted hover:text-text sm:h-11"
-              >
-                Open <ArrowUpRight className="ml-2 size-4" />
-              </a>
             </div>
-          </div>
+          ) : (
+            <div className="result my-auto w-full max-w-2xl space-y-4">
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <p className="inline-flex items-center gap-2 text-sm font-medium text-success">
+                    {pasteZeroKnowledge ? (
+                      <ShieldCheck className="h-4 w-4" aria-hidden="true" />
+                    ) : (
+                      <Check className="h-4 w-4" aria-hidden="true" />
+                    )}
+                    <span role="status">
+                      {copyStatus || (pasteZeroKnowledge ? "Encrypted locally" : "Paste created")}
+                    </span>
+                  </p>
+                  {pasteZeroKnowledge && (
+                    <span className="zk-pill">
+                      Zero-knowledge · key in #zk
+                      {pasteZkPassphraseUsed ? " + passphrase" : ""}
+                    </span>
+                  )}
+                </div>
+                <h1
+                  tabIndex={-1}
+                  ref={resultHeading}
+                  className="text-2xl font-semibold tracking-tight outline-none"
+                >
+                  {agentMode ? "Agent receipt ready" : "Your link is ready"}
+                </h1>
+                <p className="text-sm leading-relaxed text-muted-foreground">
+                  {pasteZeroKnowledge
+                    ? pasteZkPassphraseUsed
+                      ? "Encrypted in your browser (AES-256-GCM). The key lives only in the #zk link fragment; recipients also need your passphrase."
+                      : "Encrypted in your browser (AES-256-GCM). The key lives only in the #zk link fragment and never reached the server."
+                    : pasteEncryptionKey
+                      ? "This link needs a separate key. Save the key or receipt before leaving."
+                      : "Anyone with the link can read this unlisted paste."}
+                  {burnAfterReading
+                    ? " The first successful read uses the link."
+                    : " Expires in " +
+                      retentionOptions
+                        .find((item) => item.value === retentionMinutes)
+                        ?.label.replace(" (default)", "") +
+                      "."}
+                </p>
+              </div>
+              {agentMode && !pasteZeroKnowledge && (
+                <AgentHandoff
+                  primary
+                  url={shareLink}
+                  secret={pasteEncryptionKey}
+                  algorithm={pasteEncryption}
+                  burn={burnAfterReading}
+                />
+              )}
+              {issue && (
+                <p role="alert" className="text-danger">
+                  {issue}
+                </p>
+              )}
+              <div className="flex flex-col gap-2 sm:flex-row">
+                <input
+                  id="share-url"
+                  type="text"
+                  readOnly
+                  aria-label="Share link"
+                  value={shareLink}
+                  onFocus={(event) => event.target.select()}
+                  className={`${inputClasses} min-h-12 font-mono text-xs sm:min-h-11`}
+                />
+                <button
+                  type="button"
+                  onClick={() => void copyLink(shareLink)}
+                  disabled={isCopying}
+                  className={agentMode ? "tool" : "primary"}
+                  aria-label="Copy link"
+                >
+                  <Copy className="h-4 w-4" aria-hidden="true" />
+                  {isCopying ? "Copying" : "Copy link"}
+                </button>
+              </div>
+              <div className="flex flex-wrap items-end gap-2">
+                {pasteEncryptionKey && (
+                  <button className="tool" type="button" onClick={handleCopyKey}>
+                    <KeyRound />
+                    Copy encryption key
+                  </button>
+                )}
+                {shortShareLink ? (
+                  <div className="min-w-48 flex-1 space-y-1">
+                    <label htmlFor="short-share-url" className="text-xs text-muted-foreground">
+                      Short link
+                    </label>
+                    <input
+                      id="short-share-url"
+                      readOnly
+                      aria-label="Short link"
+                      value={shortShareLink}
+                      onFocus={(event) => event.target.select()}
+                      className={`${inputClasses} min-h-12 font-mono text-xs sm:min-h-11`}
+                    />
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => void handleMintShortLink()}
+                    disabled={isMintingShort || !createdPasteId}
+                    className="inline-flex h-12 items-center justify-center gap-2 rounded-md bg-muted px-3 text-sm text-text disabled:opacity-60 sm:h-11"
+                  >
+                    <Link2 className="h-4 w-4" aria-hidden="true" />
+                    {isMintingShort ? "Making short link…" : "Make short link"}
+                  </button>
+                )}
+              </div>
+              <div className="share-actions grid grid-cols-4 gap-2 sm:flex sm:flex-wrap">
+                <button
+                  type="button"
+                  onClick={handleShareLink}
+                  disabled={sharing || isSavingImage}
+                  className="inline-flex h-12 items-center justify-center gap-2 rounded-md bg-muted px-3 text-sm text-text sm:h-11"
+                  aria-label="Share link"
+                >
+                  <Share2 className="h-4 w-4" aria-hidden="true" />
+                  Share
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setQrDataUrl(null);
+                    setShowQr((open) => !open);
+                  }}
+                  aria-pressed={showQr}
+                  className={`inline-flex h-12 items-center justify-center gap-2 rounded-md px-3 text-sm sm:h-11 ${
+                    showQr ? "bg-text text-background" : "bg-muted text-text"
+                  }`}
+                  aria-label={showQr ? "Hide QR code" : "Show QR code"}
+                >
+                  <QrCode className="h-4 w-4" aria-hidden="true" />
+                  QR
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleSaveImage()}
+                  disabled={isSavingImage || sharing}
+                  className="inline-flex h-12 items-center justify-center gap-2 rounded-md bg-muted px-3 text-sm text-text disabled:opacity-60 sm:h-11"
+                  aria-label={isSavingImage ? "Saving share image…" : "Save share image"}
+                >
+                  <ImageDown className="h-4 w-4" aria-hidden="true" />
+                  {isSavingImage ? "Saving" : "Image"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleCopyWhisper()}
+                  disabled={isCopying}
+                  className="inline-flex h-12 items-center justify-center gap-2 rounded-md bg-muted px-3 text-sm text-text disabled:opacity-60 sm:h-11"
+                  aria-label="Copy a share note"
+                >
+                  <ScrollText className="h-4 w-4" aria-hidden="true" />
+                  Note
+                </button>
+              </div>
+              {showQr && qrDataUrl && (
+                <div className="w-fit rounded-lg bg-surface p-2 shadow-soft">
+                  <img
+                    src={qrDataUrl}
+                    alt="QR code for the paste share link"
+                    width={160}
+                    height={160}
+                    className="block h-40 w-40 rounded-md"
+                  />
+                </div>
+              )}
+              {revokeReceipt && (
+                <div
+                  className="flex flex-wrap items-center gap-2 border-t border-border pt-3"
+                  aria-label="Sender kill switch"
+                >
+                  {confirmingRevoke ? (
+                    <>
+                      <span className="text-sm font-medium text-text">
+                        Permanently destroy this paste now?
+                      </span>
+                      <div className="ml-auto flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setConfirmingRevoke(false)}
+                          disabled={isRevoking}
+                          className="tool"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleConfirmRevoke()}
+                          disabled={isRevoking}
+                          className="danger-confirm inline-flex min-h-11 items-center gap-2 rounded-md px-3.5 text-sm"
+                        >
+                          <Trash2 className="h-4 w-4" aria-hidden="true" />
+                          {isRevoking ? "Revoking…" : "Confirm revoke"}
+                        </button>
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmingRevoke(true)}
+                        className="tool text-danger"
+                      >
+                        <ShieldOff className="h-4 w-4" aria-hidden="true" />
+                        <span className="text-danger">Revoke link</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyRevokeReceipt()}
+                        className="tool"
+                        title="Copy one-time revoke receipt before closing this tab"
+                      >
+                        <KeyRound className="h-4 w-4" aria-hidden="true" />
+                        Copy revoke receipt
+                      </button>
+                    </>
+                  )}
+                </div>
+              )}
+              {!agentMode && !pasteZeroKnowledge && (
+                <AgentHandoff
+                  url={shareLink}
+                  secret={pasteEncryptionKey}
+                  algorithm={pasteEncryption}
+                  burn={burnAfterReading}
+                />
+              )}
+              <div className="flex gap-2 border-t border-border pt-4">
+                <button
+                  type="button"
+                  onClick={newPaste}
+                  className="inline-flex h-12 flex-1 items-center justify-center rounded-md bg-muted text-sm font-medium sm:h-11"
+                >
+                  New paste
+                </button>
+                <a
+                  href={shareLink}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex h-12 flex-1 items-center justify-center rounded-md text-sm font-medium text-muted-foreground hover:bg-muted hover:text-text sm:h-11"
+                >
+                  Open <ArrowUpRight className="ml-2 size-4" />
+                </a>
+              </div>
+            </div>
+          )}
         </section>
       ) : (
         <>
@@ -843,14 +1142,43 @@ export const PasteFormPage = () => {
               {stats.bytes > MAX_PASTE_BYTES * 0.9 && (
                 <span className="text-danger">{Math.ceil(stats.bytes / 1024)} / 1024 KiB</span>
               )}
+              {preRedactionDraft !== null && (
+                <button
+                  type="button"
+                  className="inline-action"
+                  onClick={handleUndoRedaction}
+                  aria-label="Undo redaction"
+                >
+                  <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                  Undo redaction ({lastRedactedCount})
+                </button>
+              )}
+              {!isEncrypted &&
+                preRedactionDraft === null &&
+                review === null &&
+                liveSecrets.length > 0 && (
+                  <button
+                    type="button"
+                    className="inline-action"
+                    onClick={handleRedactSecrets}
+                  >
+                    <ShieldCheck className="h-3 w-3" aria-hidden="true" />
+                    Redact {liveSecrets.length} secret{liveSecrets.length === 1 ? "" : "s"}
+                  </button>
+                )}
               {agentMode ? (
                 <span className="agent-note" role="status">
                   Server-side encryption · The private receipt includes the key.
                 </span>
+              ) : isZkMode ? (
+                <span className="ml-auto hidden text-accent md:inline-flex md:items-center md:gap-1.5">
+                  <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
+                  Zero-knowledge E2EE · key stays in #zk
+                </span>
               ) : (
                 <span className="ml-auto hidden md:block">
                   Unlisted ·{" "}
-                  {requiresKey ? "Server-side encryption" : "Anyone with the link can read"}
+                  {isServerEncrypted ? "Server-side encryption" : "Anyone with the link can read"}
                 </span>
               )}
             </div>
@@ -878,55 +1206,98 @@ export const PasteFormPage = () => {
                   </p>
                 </div>
               )}
-              {requiresKey && !agentMode && (
-                <div className="encryption-fields space-y-2 px-3 pt-3 sm:px-4">
-                  <div className="grid gap-2 sm:grid-cols-[minmax(0,11rem)_minmax(0,1fr)_auto] sm:items-end">
-                    <div className="min-w-0">
-                      <label className={fieldLabelClasses} htmlFor="encryption">
-                        Algorithm
-                      </label>
-                      <select
-                        id="encryption"
-                        value={encryption}
-                        onChange={(event) =>
-                          setEncryption(event.target.value as EncryptionAlgorithm)
-                        }
-                        className={`${inputClasses} min-h-12 sm:min-h-10`}
+              {isEncrypted && !agentMode && (
+                <div className="encryption-fields space-y-2.5 px-3 pt-3 sm:px-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="mode-switch" role="group" aria-label="Encryption mode">
+                      <button
+                        type="button"
+                        aria-pressed={isZkMode}
+                        onClick={() => selectEncryptionMode("zero_knowledge")}
                       >
-                        {encryptionOptions
-                          .filter((option) => option.value !== "none")
-                          .map((option) => (
-                            <option key={option.value} value={option.value}>
-                              {option.label}
-                            </option>
-                          ))}
-                      </select>
+                        <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
+                        Zero-knowledge (E2EE)
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={isServerEncrypted}
+                        onClick={() => selectEncryptionMode("server_side")}
+                      >
+                        <Lock className="h-3.5 w-3.5" aria-hidden="true" />
+                        Server-side
+                      </button>
                     </div>
-                    <div className="min-w-0">
-                      <label className={fieldLabelClasses} htmlFor="encryptionKey">
-                        Encryption key
+                  </div>
+                  {isZkMode ? (
+                    <div className="space-y-1.5">
+                      <label className={fieldLabelClasses} htmlFor="zkPassphrase">
+                        Passphrase (optional)
                       </label>
                       <input
-                        id="encryptionKey"
+                        id="zkPassphrase"
                         type="password"
                         autoComplete="new-password"
-                        value={encryptionKey}
-                        onChange={(event) => setEncryptionKey(event.target.value)}
-                        placeholder="Shared secret or passphrase"
+                        value={zkPassphrase}
+                        onChange={(event) => setZkPassphrase(event.target.value)}
+                        placeholder="Optional extra passphrase (PBKDF2-SHA256)"
                         className={`${inputClasses} min-h-12 font-mono sm:min-h-10`}
                       />
+                      <p className="text-xs leading-relaxed text-muted-foreground">
+                        Encrypted in your browser (AES-256-GCM). The decryption key stays in the{" "}
+                        <code>#zk</code> fragment and is never sent to the server.
+                      </p>
                     </div>
-                    <button
-                      type="button"
-                      onClick={handleGenerateEncryptionKey}
-                      className="inline-flex h-12 w-full shrink-0 items-center justify-center rounded-md bg-muted px-3 text-sm font-medium text-text hover:bg-border sm:h-10 sm:w-auto"
-                    >
-                      Generate
-                    </button>
-                  </div>
-                  <p className="text-xs leading-relaxed text-muted-foreground">
-                    Server-side encryption. Send the key separately from the link.
-                  </p>
+                  ) : (
+                    <>
+                      <div className="grid gap-2 sm:grid-cols-[minmax(0,11rem)_minmax(0,1fr)_auto] sm:items-end">
+                        <div className="min-w-0">
+                          <label className={fieldLabelClasses} htmlFor="encryption">
+                            Algorithm
+                          </label>
+                          <select
+                            id="encryption"
+                            value={encryption}
+                            onChange={(event) =>
+                              setEncryption(event.target.value as EncryptionAlgorithm)
+                            }
+                            className={`${inputClasses} min-h-12 sm:min-h-10`}
+                          >
+                            {encryptionOptions
+                              .filter((option) => option.value !== "none")
+                              .map((option) => (
+                                <option key={option.value} value={option.value}>
+                                  {option.label}
+                                </option>
+                              ))}
+                          </select>
+                        </div>
+                        <div className="min-w-0">
+                          <label className={fieldLabelClasses} htmlFor="encryptionKey">
+                            Encryption key
+                          </label>
+                          <input
+                            id="encryptionKey"
+                            type="password"
+                            autoComplete="new-password"
+                            value={encryptionKey}
+                            onChange={(event) => setEncryptionKey(event.target.value)}
+                            placeholder="Shared secret or passphrase"
+                            className={`${inputClasses} min-h-12 font-mono sm:min-h-10`}
+                          />
+                        </div>
+                        <button
+                          type="button"
+                          onClick={handleGenerateEncryptionKey}
+                          className="inline-flex h-12 w-full shrink-0 items-center justify-center rounded-md bg-muted px-3 text-sm font-medium text-text hover:bg-border sm:h-10 sm:w-auto"
+                        >
+                          Generate
+                        </button>
+                      </div>
+                      <p className="text-xs leading-relaxed text-muted-foreground">
+                        Server-side encryption. Send the key separately from the link.
+                      </p>
+                    </>
+                  )}
                 </div>
               )}
             </div>
@@ -940,12 +1311,24 @@ export const PasteFormPage = () => {
                 The page asks before opening. API and raw reads use the link. Deletion is best-effort.
               </p>
             )}
-            {review !== null && !requiresKey && (
-              <div className="flex flex-wrap items-center gap-x-2 py-1 text-sm">
+            {review !== null && !isEncrypted && (
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1 py-1 text-sm">
                 <p role="alert" className="min-w-52 flex-1">
-                  Possible key or private receipt. Anyone with the link could read it.
+                  Detected{" "}
+                  {reviewSecrets.length > 0
+                    ? `${reviewSecrets.length} likely secret${reviewSecrets.length === 1 ? "" : "s"} (${reviewSecretLabels.join(", ")})`
+                    : "a possible key or private receipt"}
+                  . Anyone with the link could read it.
                 </p>
-                <div className="flex items-center gap-1">
+                <div className="flex flex-wrap items-center gap-1">
+                  <button
+                    type="button"
+                    className="tool text-accent"
+                    onClick={handleRedactSecrets}
+                  >
+                    <ShieldCheck className="h-4 w-4" aria-hidden="true" />
+                    <span className="text-accent">Redact secrets</span>
+                  </button>
                   <button
                     type="button"
                     className="tool"
@@ -1044,7 +1427,8 @@ export const PasteFormPage = () => {
                   {retentionOptions
                     .find((item) => item.value === retentionMinutes)
                     ?.label.replace(" (default)", "")}
-                  {burnAfterReading ? " · Burn" : ""} · {requiresKey ? "Encrypted" : "Unencrypted"}
+                  {burnAfterReading ? " · Burn" : ""} ·{" "}
+                  {isZkMode ? "Zero-knowledge" : isServerEncrypted ? "Server-encrypted" : "Unencrypted"}
                 </span>
                 <ChevronDown size={16} />
               </button>
@@ -1083,11 +1467,11 @@ export const PasteFormPage = () => {
                     setAgentMode(false);
                     toggleEncryption();
                   }}
-                  aria-pressed={requiresKey}
+                  aria-pressed={isEncrypted}
                   aria-label="Encrypt"
                 >
-                  <Lock />
-                  Encrypt
+                  {isZkMode ? <ShieldCheck /> : <Lock />}
+                  {isZkMode ? "Zero-knowledge" : "Encrypt"}
                 </button>
               </div>
               <button
