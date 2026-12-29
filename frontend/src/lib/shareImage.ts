@@ -62,10 +62,11 @@ export interface ShareImageOptions {
 
 /** Square share card: mark + QR + short id. Burn and encrypt print under the code. The image is a carrier, not a vault. */
 export const renderShareImage = async (
-  url: string,
+  link: string,
   colors: ShareImageColors,
   extras: { burn?: boolean; encryptionLabel?: string } = {},
 ): Promise<Blob> => {
+  const url = publicPasteUrl(link);
   const canvas = document.createElement("canvas");
   canvas.width = SIZE;
   canvas.height = SIZE;
@@ -106,7 +107,7 @@ export const renderShareImage = async (
 
   const png = await canvasPng(canvas);
   const withSoftware = injectPngText(png, "Software", "copypaste.fyi");
-  const withUrl = injectPngText(withSoftware, "URL", publicPasteUrl(url));
+  const withUrl = injectPngText(withSoftware, "URL", url);
   const comment = notes.length > 0 ? `${id} ${notes.join(" ")}` : id;
   const withComment = injectPngText(withUrl, "Comment", comment);
   const copy = new ArrayBuffer(withComment.byteLength);

@@ -5,16 +5,23 @@ export const MAX_PASTE_BYTES = 1_048_576;
 
 export const countLines = (text: string): number => {
   if (!text) return 0;
-  return text.split(/\r\n|\n|\r/u).length;
+  let lines = 1;
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === "\n" || (text[i] === "\r" && text[i + 1] !== "\n")) lines++;
+  }
+  return lines;
 };
 
 export const utf8Bytes = (text: string): number => new TextEncoder().encode(text).length;
 
-export const composerStats = (text: string): { chars: number; lines: number; bytes: number } => ({
-  chars: [...text].length,
-  lines: countLines(text),
-  bytes: utf8Bytes(text),
-});
+// Avoid allocating an array of every code point for large mobile drafts.
+export const composerStats = (text: string) => {
+  let chars = 0;
+  for (let i = 0; i < text.length; chars++) {
+    i += text.codePointAt(i)! > 0xffff ? 2 : 1;
+  }
+  return { chars, lines: countLines(text), bytes: utf8Bytes(text) };
+};
 
 const EXT_FORMAT: Record<string, PasteFormat> = {
   md: "markdown",

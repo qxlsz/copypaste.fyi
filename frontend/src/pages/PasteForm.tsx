@@ -1,5 +1,4 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { FormEvent } from "react";
 import { useNavigate, useLocation } from "react-router-dom";
 import { useMutation } from "@tanstack/react-query";
 import { toast } from "sonner";
@@ -40,10 +39,11 @@ import {
   renderShareImage,
   shareImageColorsFromDocument,
 } from "../lib/shareImage";
-import { whisperNote, sharePayload } from "../lib/whisper";
+import { whisperNote, sharePayload, tryShare } from "../lib/whisper";
 
 import { sniffFormatFromText } from "../lib/sniffFormat";
-import { incomingShareText } from "../lib/shareIncoming";
+import { looksPrivate } from "../lib/privateDraft";
+import { incomingShareText, withoutShareFields } from "../lib/shareIncoming";
 import {
   MAX_PASTE_BYTES,
   composerStats,
@@ -135,6 +135,16 @@ export const PasteFormPage = () => {
     }
     return incomingShareText(location.search);
   });
+  useEffect(() => {
+    const search = withoutShareFields(location.search);
+    if (search !== location.search) {
+      void navigate(
+        { pathname: location.pathname, search, hash: location.hash },
+        { replace: true, state: location.state },
+      );
+    }
+  }, [location, navigate]);
+
   const [format, setFormat] = useState<PasteFormat>(() => {
     const state = location.state as ForkState | null;
     return isPasteFormat(state?.format) ? state.format : "plain_text";
@@ -154,6 +164,7 @@ export const PasteFormPage = () => {
   const [shortShareUrl, setShortShareUrl] = useState<string | null>(null);
   const [createdPasteId, setCreatedPasteId] = useState<string | null>(null);
   const [isMintingShort, setIsMintingShort] = useState(false);
+  const [sharing, setSharing] = useState(false);
   const [isCopying, setIsCopying] = useState(false);
   const [copyStatus, setCopyStatus] = useState("");
   const [isSavingImage, setIsSavingImage] = useState(false);
@@ -165,6 +176,13 @@ export const PasteFormPage = () => {
   const [optionsOpen, setOptionsOpen] = useState(false);
   const formRef = useRef<HTMLFormElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  // Lock the exact draft synchronously, before React Query schedules the request.
+  const submitting = useRef<string | null>(null);
+  const [review, setReview] = useState<string | null>(null);
+  const focusEditor = () =>
+    formRef.current
+      ?.querySelector<HTMLElement>(".editor-area textarea, .editor-area [role=textbox]")
+      ?.focus();
   const contentRef = useRef(content);
   const idleRef = useRef(0);
   const [agentMode, setAgentMode] = useState(false);
@@ -181,6 +199,7 @@ export const PasteFormPage = () => {
     window.clearTimeout(idleRef.current);
     setIssue("");
     setNotice("");
+    setReview(null);
     contentRef.current = next;
     if (defer) {
       idleRef.current = window.setTimeout(() => setContent(next), 200);
@@ -194,13 +213,12 @@ export const PasteFormPage = () => {
   };
 
   // Preserve the last detected format when the next edit has no clear match.
+  const stats = useMemo(() => composerStats(content), [content]);
   const sniffedFormat = useMemo(
-    () => (autoFormat ? sniffFormatFromText(content) : null),
-    [autoFormat, content],
+    () => (autoFormat && stats.bytes <= MAX_PASTE_BYTES ? sniffFormatFromText(content) : null),
+    [autoFormat, content, stats.bytes],
   );
   if (sniffedFormat && sniffedFormat !== format) setFormat(sniffedFormat);
-
-  const stats = useMemo(() => composerStats(content), [content]);
 
   const importText = async (file?: File) => {
     const previous = contentRef.current;
@@ -214,7 +232,9 @@ export const PasteFormPage = () => {
         ? new TextDecoder("utf-8", { fatal: true }).decode(await file.arrayBuffer())
         : await navigator.clipboard.readText();
       if (contentRef.current !== previous) return;
-      if (utf8Bytes(next) > MAX_PASTE_BYTES) return setIssue("Clipboard text exceeds 1 MiB.");
+      if (utf8Bytes(next) > MAX_PASTE_BYTES) {
+        return setIssue("Clipboard text exceeds 1 MiB. Paste directly in the editor to shorten it.");
+      }
       if (next.includes("\0")) return setIssue("Choose plain text or code without binary data.");
       if (!next.trim()) return setIssue(file ? "That file is empty." : "Clipboard is empty.");
       updateContent(next);
@@ -225,6 +245,8 @@ export const PasteFormPage = () => {
       }
       setNotice(file ? "File opened" : "Pasted");
     } catch {
+      if (contentRef.current !== previous) return;
+      if (!file) focusEditor();
       setIssue(
         file
           ? "Could not read this file. Choose a UTF-8 text file."
@@ -237,10 +259,11 @@ export const PasteFormPage = () => {
 
   const mutation = useMutation({
     mutationFn: async () => {
-      const live = contentRef.current;
+      const live = submitting.current;
+      if (live === null) throw new Error("Missing draft.");
       const payload: CreatePastePayload = {
         content: live,
-        format,
+        format: autoFormat && live !== content ? (sniffFormatFromText(live) ?? format) : format,
         retention_minutes: retentionMinutes ? Number(retentionMinutes) : undefined,
         burn_after_reading: burnAfterReading || undefined,
       };
@@ -262,6 +285,7 @@ export const PasteFormPage = () => {
       };
     },
     onSuccess: (result) => {
+      submitting.current = null;
       const usedEncryption = encryption;
       const usedEncryptionKey = encryption === "none" ? "" : encryptionKey;
       try {
@@ -276,13 +300,14 @@ export const PasteFormPage = () => {
       setCreatedPasteId(result.id);
       setShortShareUrl(result.shortUrl ?? null);
       // Only plain links auto-copy. Receipts and keys require a separate gesture.
-      if (usedEncryption === "none") void copyLink(result.shareableUrl);
+      if (usedEncryption === "none") void copyLink(result.shareableUrl, false);
       setEncryptionKey("");
       if (usedEncryption !== "none") {
         setEncryption("none");
       }
     },
     onError: (error: unknown) => {
+      submitting.current = null;
       if (
         error instanceof ApiError &&
         error.status === 400 &&
@@ -302,18 +327,15 @@ export const PasteFormPage = () => {
     },
   });
 
-  const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    if (mutation.isPending || reading || shareLink) return;
+  const submit = (confirmed = false) => {
+    if (submitting.current !== null || mutation.isPending || reading || shareLink) return;
     const live = contentRef.current;
     setIssue("");
     setNotice("");
     if (utf8Bytes(live) > MAX_PASTE_BYTES) return setIssue("Shorten your paste to 1 MiB or less.");
     if (!live.trim()) {
       setIssue("Type or paste something first.");
-      formRef.current
-        ?.querySelector<HTMLElement>(".editor-area textarea, .editor-area [role=textbox]")
-        ?.focus();
+      focusEditor();
       return;
     }
     if (encryption !== "none") {
@@ -330,11 +352,18 @@ export const PasteFormPage = () => {
       });
       return;
     }
-    setShareLink(null);
+    if (encryption === "none" && !(confirmed && review === live) && looksPrivate(live)) {
+      setOptionsOpen(false);
+      setReview(live);
+      return;
+    }
+    submitting.current = live;
+    setReview(null);
     mutation.mutate();
   };
 
-  const submitForm = () => {
+  const submitForm = (event: KeyboardEvent) => {
+    if (event.repeat || event.isComposing) return;
     // A hash navigation can precede React committing the new workspace.
     if (window.location.hash === "#agents") return;
     if (!document.querySelector("[aria-modal=true]")) formRef.current?.requestSubmit();
@@ -404,15 +433,14 @@ export const PasteFormPage = () => {
         buildPasteShareUrl(minted.shortUrl ?? minted.shareableUrl, "", window.location.origin),
       );
       toast.success("Short link ready");
-    } catch (error) {
-      const message = error instanceof Error ? error.message : "Unknown error";
-      toast.error("Unable to mint a short link", { description: message });
+    } catch {
+      toast.error("Unable to mint a short link.");
     } finally {
       setIsMintingShort(false);
     }
   };
 
-  const copyLink = async (url: string) => {
+  const copyLink = async (url: string, selectOnFailure = true) => {
     setIssue("");
     setIsCopying(true);
     setCopyStatus("");
@@ -420,6 +448,11 @@ export const PasteFormPage = () => {
       await navigator.clipboard.writeText(url);
       setCopyStatus("Link copied");
     } catch {
+      if (selectOnFailure) {
+        const input = formRef.current?.querySelector<HTMLInputElement>("#share-url");
+        input?.focus();
+        input?.select();
+      }
       setIssue("Select the link to copy it manually.");
     } finally {
       setIsCopying(false);
@@ -429,17 +462,18 @@ export const PasteFormPage = () => {
   const handleCopyWhisper = async () => {
     const urlToCopy = shareLink;
     if (!urlToCopy) return;
+    setCopyStatus("");
     try {
       await navigator.clipboard.writeText(whisperNote(urlToCopy));
       setIssue("");
       setCopyStatus("Share note copied");
-    } catch (error) {
-      const message = error instanceof Error ? error.message : "Unknown error";
-      toast.error("Unable to copy note", { description: message });
+    } catch {
+      toast.error("Unable to copy note.");
     }
   };
 
   const handleCopyKey = async () => {
+    setCopyStatus("");
     try {
       await navigator.clipboard.writeText(pasteEncryptionKey);
       setIssue("");
@@ -450,20 +484,15 @@ export const PasteFormPage = () => {
   };
 
   const handleShareLink = async () => {
-    const urlToShare = shareLink;
-    if (!urlToShare) return;
-    if (typeof navigator.share === "function") {
-      try {
-        await navigator.share(sharePayload(urlToShare));
-      } catch (error) {
-        // The user dismissing the share sheet is not an error worth surfacing.
-        if (error instanceof Error && error.name === "AbortError") return;
-        const message = error instanceof Error ? error.message : "Unknown error";
-        toast.error("Unable to share link", { description: message });
-      }
-      return;
+    if (!shareLink || sharing) return;
+    setSharing(true);
+    setIssue("");
+    setCopyStatus("");
+    try {
+      if (!(await tryShare(sharePayload(shareLink)))) await copyLink(shareLink);
+    } finally {
+      setSharing(false);
     }
-    await copyLink(urlToShare);
   };
 
   const handleSaveImage = async () => {
@@ -479,25 +508,10 @@ export const PasteFormPage = () => {
       const file = new File([blob], `copypaste-${pasteIdFromShareUrl(urlToShare)}.png`, {
         type: "image/png",
       });
-      const canShareFile =
-        typeof navigator.share === "function" &&
-        typeof navigator.canShare === "function" &&
-        navigator.canShare({ files: [file] });
-      if (canShareFile) {
-        try {
-          await navigator.share({
-            files: [file],
-            title: "copypaste.fyi",
-          });
-          return;
-        } catch (error) {
-          if (error instanceof Error && error.name === "AbortError") return;
-        }
-      }
+      if (await tryShare({ files: [file], title: "copypaste.fyi" })) return;
       downloadBlob(file, file.name);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : "Unknown error";
-      toast.error("Unable to make share image", { description: message });
+    } catch {
+      toast.error("Unable to make share image.");
     } finally {
       setIsSavingImage(false);
     }
@@ -512,11 +526,10 @@ export const PasteFormPage = () => {
       .then((dataUrl) => {
         if (!cancelled) setQrDataUrl(dataUrl);
       })
-      .catch((error: unknown) => {
+      .catch(() => {
         if (cancelled) return;
         setQrDataUrl(null);
-        const message = error instanceof Error ? error.message : "Unknown error";
-        toast.error("Unable to generate QR code", { description: message });
+        toast.error("Unable to generate QR code.");
       });
     return () => {
       cancelled = true;
@@ -524,6 +537,7 @@ export const PasteFormPage = () => {
   }, [shareLink, showQr]);
 
   const newPaste = () => {
+    submitting.current = null;
     setShareLink(null);
     setCopyStatus("");
     setIssue("");
@@ -567,7 +581,10 @@ export const PasteFormPage = () => {
       ref={formRef}
       aria-label={shareLink ? "Share paste" : "New paste"}
       className="workspace flex min-h-0 flex-1 flex-col"
-      onSubmit={handleSubmit}
+      onSubmit={(event) => {
+        event.preventDefault();
+        submit();
+      }}
     >
       {shareLink ? (
         <section
@@ -672,6 +689,7 @@ export const PasteFormPage = () => {
               <button
                 type="button"
                 onClick={handleShareLink}
+                disabled={sharing || isSavingImage}
                 className="inline-flex h-12 items-center justify-center gap-2 rounded-md bg-muted px-3 text-sm text-text sm:h-11"
                 aria-label="Share link"
               >
@@ -696,7 +714,7 @@ export const PasteFormPage = () => {
               <button
                 type="button"
                 onClick={() => void handleSaveImage()}
-                disabled={isSavingImage}
+                disabled={isSavingImage || sharing}
                 className="inline-flex h-12 items-center justify-center gap-2 rounded-md bg-muted px-3 text-sm text-text disabled:opacity-60 sm:h-11"
                 aria-label={isSavingImage ? "Saving share image…" : "Save share image"}
               >
@@ -770,14 +788,6 @@ export const PasteFormPage = () => {
                 window.clearTimeout(idleRef.current);
                 setContent(contentRef.current);
               }}
-              onPasteCapture={(event) => {
-                if (utf8Bytes(event.clipboardData.getData("text/plain")) > MAX_PASTE_BYTES) {
-                  event.preventDefault();
-                  event.stopPropagation();
-                  setNotice("");
-                  setIssue("Clipboard text exceeds 1 MiB.");
-                }
-              }}
               onKeyDownCapture={(event) => {
                 if (
                   event.key === "Enter" &&
@@ -787,7 +797,7 @@ export const PasteFormPage = () => {
                 ) {
                   event.preventDefault();
                   event.stopPropagation();
-                  submitForm();
+                  submitForm(event.nativeEvent);
                 }
               }}
               className={`editor-area relative min-h-0 flex-1 overflow-hidden ${isDragging ? "bg-muted/40" : ""}`}
@@ -920,15 +930,37 @@ export const PasteFormPage = () => {
                 </div>
               )}
             </div>
-            {issue && (
+            {(issue || stats.bytes > MAX_PASTE_BYTES) && (
               <p className="issue" role="alert">
-                {issue}
+                {issue || "Shorten your paste to 1 MiB or less."}
               </p>
             )}
             {burnAfterReading && (
               <p className="issue text-warning">
                 Link previews can use up the only read. Deletion isn’t guaranteed.
               </p>
+            )}
+            {review !== null && !requiresKey && (
+              <div className="flex flex-wrap items-center gap-x-2 py-1 text-sm">
+                <p role="alert" className="min-w-52 flex-1">
+                  Possible key or private receipt. Anyone with the link could read it.
+                </p>
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    className="tool"
+                    onClick={() => {
+                      setReview(null);
+                      focusEditor();
+                    }}
+                  >
+                    Edit
+                  </button>
+                  <button type="button" className="tool" onClick={() => submit(true)}>
+                    <span className="text-danger">Share anyway</span>
+                  </button>
+                </div>
+              </div>
             )}
             <div className="dock">
               <div className="imports">

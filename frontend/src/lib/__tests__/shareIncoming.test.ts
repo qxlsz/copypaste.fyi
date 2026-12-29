@@ -13,3 +13,9 @@ describe("incomingShareText", () => {
     expect(incomingShareText("text=same&title=same")).toBe("same");
   });
 });
+
+it("preserves code indentation and avoids a repeated title and embedded URL", () => {
+  const text = "  heading\n  see https://example.test here\n";
+  const query = new URLSearchParams({ title: "heading", text, url: "https://example.test" });
+  expect(incomingShareText(query.toString())).toBe(text);
+});

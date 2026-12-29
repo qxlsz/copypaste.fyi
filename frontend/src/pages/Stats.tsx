@@ -1,182 +1,230 @@
-import { useState } from "react";
-import { useQuery } from "@tanstack/react-query";
-import {
-  ApiError,
-  fetchStatsSummary,
-  fetchTraffic,
-  setAdminToken,
-  type TrafficSummary,
-} from "../api/client";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { StatsSummary } from "../api/types";
 import { format } from "date-fns";
 import { AreaGroupChart } from "../components/charts/AreaGroupChart";
 import { DistributionCard } from "../components/charts/DistributionCard";
+import { useTraffic } from "./useTraffic";
+
+const control =
+  "min-h-11 rounded-md border border-border px-3 text-sm hover:bg-muted focus-visible:outline-accent";
+const clock = (at: number) => format(at, "HH:mm:ss");
+
+function duration(ms: number) {
+  const seconds = Math.round(ms / 1000);
+  const minutes = Math.floor(seconds / 60);
+  return [minutes && `${minutes} min`, seconds % 60 && `${seconds % 60} sec`]
+    .filter(Boolean)
+    .join(" ");
+}
 
 export const StatsPage = () => {
-  const [tokenInput, setTokenInput] = useState("");
-  const { data, isLoading, isError, error, refetch } = useQuery({
-    queryKey: ["stats-summary"],
-    queryFn: fetchStatsSummary,
-    retry: false,
-  });
-  const traffic = useQuery({
-    queryKey: ["stats-traffic"],
-    queryFn: fetchTraffic,
-    retry: false,
-  });
+  // Empty probes the existing public opt-in. Null stops all requests.
+  const [token, setToken] = useState<string | null>("");
+  const tokenInput = useRef<HTMLInputElement>(null);
+  const lock = useCallback(() => setToken(null), []);
+  useEffect(() => {
+    try {
+      sessionStorage.removeItem("copypaste-admin-token");
+    } catch {
+      /* Storage may be disabled. */
+    }
+    // A history restore can retain the document, including an unfinished entry.
+    const leave = () => {
+      if (tokenInput.current) tokenInput.current.value = "";
+      if (token) lock();
+    };
+    window.addEventListener("pagehide", leave);
+    return () => window.removeEventListener("pagehide", leave);
+  }, [lock, token]);
 
-  const unauthorized = error instanceof ApiError && (error.status === 401 || error.status === 403);
-
-  if (unauthorized) {
-    return (
-      <section className="mx-auto max-w-md space-y-4">
-        <h1 className="text-2xl font-medium tracking-tight text-text">Admin only</h1>
-        <p className="text-sm leading-relaxed text-muted-foreground">
-          Counts live in this server process. They are not sent to a third party. Paste the operator
-          token to view them.
-        </p>
-        <form
-          className="space-y-3"
-          onSubmit={(event) => {
-            event.preventDefault();
-            setAdminToken(tokenInput.trim());
-            void refetch();
-            void traffic.refetch();
-          }}
-        >
-          <input
-            type="password" aria-label="Admin token"
-            value={tokenInput}
-            onChange={(event) => setTokenInput(event.target.value)}
-            className="h-12 w-full rounded-md border border-border bg-surface px-3 text-sm"
-            placeholder="COPYPASTE_ADMIN_TOKEN"
-            autoComplete="off"
-          />
-          <button
-            type="submit"
-            className="inline-flex h-12 items-center rounded-md bg-accent px-4 text-sm text-accent-foreground"
-          >
-            Unlock
-          </button>
-        </form>
-      </section>
-    );
-  }
-
-  if (isLoading) {
-    return (
-      <div
-        className="flex min-h-[40vh] items-center justify-center"
+  if (token !== null) return <StatsContent token={token} onDenied={lock} />;
+  return (
+    <section className="mx-auto max-w-md space-y-4">
+      <h1 className="text-2xl font-medium tracking-tight text-text">
+        Admin only
+      </h1>
+      <p
         role="status"
-        aria-label="Loading stats"
+        className="text-sm leading-relaxed text-muted-foreground"
       >
-        <span className="h-5 w-5 animate-spin rounded-full border-2 border-border border-t-accent" />
-      </div>
-    );
-  }
-
-  if (isError) {
-    const message = error instanceof Error ? error.message : "Unknown error";
-    return (
-      <section className="mx-auto max-w-md space-y-2">
-        <h1 className="text-2xl font-medium tracking-tight text-text">Could not load stats</h1>
-        <p className="text-sm leading-relaxed text-muted-foreground">{message}</p>
-      </section>
-    );
-  }
-
-  return data ? <StatsContent summary={data} traffic={traffic.data} /> : null;
+        Access restricted. Enter an operator token to view stats. Leaving this
+        page clears it.
+      </p>
+      <form
+        className="space-y-3"
+        onSubmit={(event) => {
+          event.preventDefault();
+          const input = tokenInput.current;
+          if (!input) return;
+          const value = input.value.trim();
+          input.value = "";
+          if (value) setToken(value);
+        }}
+      >
+        <input
+          ref={tokenInput}
+          type="password"
+          aria-label="Admin token"
+          required
+          className="h-12 w-full rounded-md border border-border bg-surface px-3"
+          placeholder="COPYPASTE_ADMIN_TOKEN"
+          autoComplete="off"
+        />
+        <button
+          type="submit"
+          className="inline-flex h-12 items-center rounded-md bg-accent px-4 text-sm text-accent-foreground"
+        >
+          Unlock
+        </button>
+      </form>
+    </section>
+  );
 };
 
 const StatsContent = ({
-  summary,
-  traffic,
+  token,
+  onDenied,
 }: {
-  summary: StatsSummary;
-  traffic?: TrafficSummary;
+  token: string;
+  onDenied: () => void;
 }) => {
-  const encryptedCount = summary.encryptionUsage.reduce((acc, item) => acc + item.count, 0);
-
+  const {
+    history,
+    snapshot,
+    summaryFailed,
+    failed,
+    offline,
+    resuming,
+    paused,
+    setPaused,
+  } = useTraffic(token, onDenied);
+  const last = history.at(-1);
+  const first = history[0];
+  const deltas = history
+    .slice(1)
+    .map((point, i) => point.pageviews - history[i].pageviews);
+  const peak = Math.max(0, ...deltas);
+  const status = offline
+    ? "Offline"
+    : paused
+      ? "Paused"
+      : resuming && last
+        ? "Refreshing…"
+        : failed
+          ? "Refresh failed · retrying"
+          : !last
+            ? "Checking access…"
+            : "Updates every 15 seconds";
   return (
-    <div className="mx-auto max-w-3xl space-y-10">
-      <header className="space-y-2">
-        <h1 className="text-3xl font-medium tracking-tight text-text">This instance</h1>
-        <p className="max-w-lg text-sm leading-relaxed text-muted-foreground">
-          Live counts on this process. Public copypaste.fyi keeps pastes and visit totals in memory,
-          so a deploy resets the figures. No paste ids, no cookies.
+    <div className="mx-auto max-w-3xl space-y-8">
+      <section className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h1 className="text-2xl font-medium tracking-tight">Pageviews</h1>
+          <div className="flex gap-2">
+            <button
+              className={control}
+              onClick={() => setPaused((value) => !value)}
+            >
+              {paused ? "Resume" : "Pause"}
+            </button>
+            {token && (
+              <button className={control} onClick={onDenied}>
+                Lock
+              </button>
+            )}
+          </div>
+        </div>
+        <p className="text-sm text-muted-foreground">
+          <span role="status">
+            {status}
+            {last && (failed || offline || resuming) && " · stale"}
+          </span>
+          {last && <> · Last updated {clock(last.at)}</>}
         </p>
-      </header>
+        {last &&
+          (deltas.length === 0 ? (
+            <p className="py-6 text-sm">
+              Waiting for a second reading to measure new pageviews.
+            </p>
+          ) : (
+            <figure className="space-y-2">
+              <figcaption className="text-sm">
+                <strong className="mr-2 font-mono text-3xl font-medium">
+                  {(last.pageviews - first.pageviews).toLocaleString()}
+                </strong>{" "}
+                new in {duration(last.at - first.at)}
+              </figcaption>
+              {peak ? (
+                <>
+                  <ol
+                    className="flex h-24 items-end gap-1 border-b border-border"
+                    aria-label="New pageviews per interval"
+                  >
+                    {deltas.map((count, i) => {
+                      const label = `${clock(history[i].at)} – ${clock(history[i + 1].at)}: ${count} pageviews`;
+                      return (
+                        <li
+                          key={history[i + 1].at}
+                          title={label}
+                          className="flex-1 rounded-t-sm bg-accent"
+                          style={{ height: `${(100 * count) / peak}%` }}
+                        >
+                          <span className="sr-only">{label}</span>
+                        </li>
+                      );
+                    })}
+                  </ol>
+                  <div className="flex justify-between font-mono text-xs text-muted-foreground">
+                    <span>{clock(first.at)}</span>
+                    <span>Peak {peak}</span>
+                    <span>{clock(last.at)}</span>
+                  </div>
+                </>
+              ) : (
+                <p className="text-sm">No new pageviews in this window.</p>
+              )}
+            </figure>
+          ))}
+        <p className="text-xs leading-relaxed text-muted-foreground">
+          Each bar counts new pageviews on this process between readings. Up to
+          five minutes of continuous observations, in local time.
+        </p>
+      </section>
+      {summaryFailed && (
+        <p role="status" className="text-sm">
+          {snapshot
+            ? "Paste snapshot is stale."
+            : "Paste snapshot unavailable."}{" "}
+          {!paused && !offline && "Retrying automatically."}
+        </p>
+      )}
+      {snapshot && <Inventory summary={snapshot.data} at={snapshot.at} />}
+    </div>
+  );
+};
 
-      <section className="grid grid-cols-2 gap-x-6 gap-y-6 sm:grid-cols-4">
+const Inventory = ({ summary, at }: { summary: StatsSummary; at: number }) => {
+  const encryptedCount = summary.encryptionUsage.reduce(
+    (acc, item) => acc + item.count,
+    0,
+  );
+  return (
+    <section className="space-y-6 border-t border-border pt-6">
+      <h2 className="font-medium">
+        Paste snapshot{" "}
+        <span className="text-sm font-normal text-muted-foreground">
+          · {clock(at)}
+        </span>
+      </h2>
+      <div className="grid grid-cols-3 gap-3">
         <Stat figure={summary.totalPastes} label="Pastes" />
         <Stat figure={summary.activePastes} label="Active" />
         <Stat figure={summary.expiredPastes} label="Expired" />
-        <Stat figure={traffic?.pageviews ?? 0} label="Pageviews" />
-      </section>
-      {traffic?.startedAt ? (
-        <p className="text-xs text-muted-foreground">
-          Counting since {format(new Date(traffic.startedAt * 1000), "d MMM yyyy HH:mm")} UTC
-        </p>
-      ) : null}
-
-      {traffic &&
-        (traffic.referrers.length > 0 ||
-          traffic.pages.length > 0 ||
-          (traffic.oses?.length ?? 0) > 0) && (
-          <section className="grid gap-10 lg:grid-cols-3">
-            <DistributionCard
-              title="Pages"
-              data={traffic.pages.map((item) => ({
-                label: item.name,
-                value: item.count,
-              }))}
-              palette="formats"
-            />
-            <DistributionCard
-              title="Referrer"
-              data={traffic.referrers.map((item) => ({
-                label: item.name,
-                value: item.count,
-              }))}
-              palette="encryption"
-            />
-            <DistributionCard
-              title="Device"
-              data={traffic.devices.map((item) => ({
-                label: item.name,
-                value: item.count,
-              }))}
-              palette="formats"
-            />
-            <DistributionCard
-              title="OS"
-              data={(traffic.oses ?? []).map((item) => ({
-                label: item.name,
-                value: item.count,
-              }))}
-              palette="encryption"
-            />
-            <DistributionCard
-              title="Country"
-              data={(traffic.countries ?? []).map((item) => ({
-                label: item.name,
-                value: item.count,
-              }))}
-              palette="formats"
-            />
-          </section>
-        )}
-      {traffic && traffic.referrers.length > 0 ? (
-        <p className="text-xs text-muted-foreground">
-          Referrer is the previous site on that tab. expaste.com is another pastebin. Those hits are
-          people opening share links, not creating pastes here. Device and OS come from the
-          User-Agent. Country is CF/Vercel/Fly country headers when present, otherwise the browser
-          language region. No IPs stored.
-        </p>
-      ) : null}
-
+      </div>
       {summary.totalPastes === 0 ? (
-        <p className="text-sm text-muted-foreground">No pastes on this instance yet.</p>
+        <p className="text-sm text-muted-foreground">
+          No pastes on this instance yet.
+        </p>
       ) : (
         <>
           <section className="grid gap-10 lg:grid-cols-2">
@@ -199,7 +247,9 @@ const StatsContent = ({
           </section>
 
           <section className="space-y-3">
-            <h2 className="text-base font-medium tracking-tight text-text">Created over time</h2>
+            <h2 className="text-base font-medium tracking-tight text-text">
+              Created over time
+            </h2>
             <AreaGroupChart
               data={summary.createdByDay.map((item) => ({
                 date: item.date,
@@ -210,12 +260,12 @@ const StatsContent = ({
           </section>
 
           <p className="text-sm text-muted-foreground">
-            {encryptedCount.toLocaleString()} encrypted · {summary.timeLockedCount.toLocaleString()}{" "}
-            time-locked
+            {encryptedCount.toLocaleString()} encrypted ·{" "}
+            {summary.timeLockedCount.toLocaleString()} time-locked
           </p>
         </>
       )}
-    </div>
+    </section>
   );
 };
 

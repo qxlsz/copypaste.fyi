@@ -28,6 +28,7 @@ export const collectVisit = (pathname: string): void => {
     body,
     keepalive: true,
     credentials: "omit",
+    referrerPolicy: "no-referrer",
     redirect: "error",
   }).catch(() => {
     /* visit counts are best-effort */

@@ -39,7 +39,11 @@ describe("provider discovery", () => {
     const providers = { google: "example", challenge: true };
     mockFetch.mockResolvedValueOnce(makeResponse(200, JSON.stringify(providers)));
     await expect(fetchAuthProviders()).resolves.toEqual(providers);
-    expect(mockFetch).toHaveBeenCalledWith("/api/auth/providers", { credentials: "omit" });
+    expect(mockFetch).toHaveBeenCalledWith("/api/auth/providers", {
+      credentials: "omit",
+      referrerPolicy: "no-referrer",
+      redirect: "error",
+    });
   });
 
   it("falls back when providers are unavailable or malformed", async () => {
