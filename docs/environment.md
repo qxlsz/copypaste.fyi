@@ -26,7 +26,8 @@ secrets in browser builds, image arguments, command arguments or URLs.
   Development (`import.meta.env.DEV`) always uses `/api` via the proxy to
   `http://127.0.0.1:8000`. Other builds default to `/api` when absent.
   Production mode with a nonempty `VERCEL` requires a nonempty value.
-  Use `/api` with the checked-in Vercel rewrites or the public Fly API base
+  Vercel uses the Node range from `frontend/package.json`. CI covers Node
+  22.24.0 and 26.13.0. Use `/api` with the checked-in Vercel rewrites or the public Fly API base
   allowed by the CSP. Keep both `vercel.json` files identical.
 
 ## Server runtime
@@ -116,6 +117,7 @@ Vault persistence is unavailable.
   settings of the same name.
 - Release skips tap or crate publishing without `HOMEBREW_TAP_TOKEN` or
   `CARGO_REGISTRY_TOKEN` respectively. Actions supplies `GITHUB_REF_NAME`
-  and `GITHUB_ENV`. Release sets `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER`
+  and `GITHUB_ENV`. Release sets `CC_aarch64_unknown_linux_gnu`,
+  `AR_aarch64_unknown_linux_gnu` and `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER`
   for cross-compilation. CI sets `CARGO_TERM_COLOR=always`.
   Cursor locates Cargo binaries under `CARGO_HOME` (default `$HOME/.cargo`).

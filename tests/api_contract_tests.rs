@@ -261,6 +261,11 @@ async fn openapi_documents_json_time_lock_and_rate_limit_status() {
     assert_eq!(response.status(), Status::Ok);
     let doc: serde_json::Value =
         serde_json::from_str(&response.into_string().await.expect("openapi")).expect("json");
+    assert_eq!(doc["openapi"], "3.1.0");
+    // These responses previously referenced schemas missing from the document.
+    for name in ["HealthResponse", "TrafficResponse", "NamedCount"] {
+        assert!(doc["components"]["schemas"][name].is_object(), "{name}");
+    }
     let read = &doc["paths"]["/api/pastes/{id}"]["get"]["responses"];
     assert!(read.get("423").is_some(), "JSON reads must document 423");
     assert!(read.get("429").is_some(), "JSON reads must document 429");

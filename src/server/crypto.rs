@@ -4,8 +4,8 @@ use base64::engine::general_purpose;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use chacha20poly1305::{ChaCha20Poly1305, Nonce as ChaNonce, XChaCha20Poly1305, XNonce};
-use rand::rngs::OsRng;
-use rand::RngCore;
+use rand::rngs::SysRng;
+use rand::TryRng;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::convert::TryInto;
@@ -16,7 +16,7 @@ const MAX_VERIFIER_RESPONSE_BYTES: usize = 16 * 1024;
 
 use hkdf::Hkdf;
 use ml_kem::kem::{Decapsulate, Encapsulate};
-use ml_kem::{Ciphertext, KemCore, MlKem768, B32};
+use ml_kem::{Ciphertext, DecapsulationKey, MlKem768, Seed};
 
 use crate::{EncryptionAlgorithm, StoredContent};
 
@@ -54,13 +54,17 @@ fn encrypt_content_sync(
         )),
         EncryptionAlgorithm::Aes256Gcm => {
             let mut salt = [0u8; 16];
-            OsRng.fill_bytes(&mut salt);
+            SysRng
+                .try_fill_bytes(&mut salt)
+                .expect("OS randomness unavailable");
             let derived = derive_key_material(key, &salt);
 
             let cipher = Aes256Gcm::new_from_slice(&*derived)
                 .map_err(|_| "failed to initialise cipher".to_string())?;
             let mut nonce_bytes = [0u8; 12];
-            OsRng.fill_bytes(&mut nonce_bytes);
+            SysRng
+                .try_fill_bytes(&mut nonce_bytes)
+                .expect("OS randomness unavailable");
             let nonce = AesNonce::from(nonce_bytes);
 
             let ciphertext = cipher
@@ -92,13 +96,17 @@ fn encrypt_content_sync(
         }
         EncryptionAlgorithm::ChaCha20Poly1305 => {
             let mut salt = [0u8; 16];
-            OsRng.fill_bytes(&mut salt);
+            SysRng
+                .try_fill_bytes(&mut salt)
+                .expect("OS randomness unavailable");
             let derived = derive_key_material(key, &salt);
 
             let cipher = ChaCha20Poly1305::new_from_slice(&*derived)
                 .map_err(|_| "failed to initialise cipher".to_string())?;
             let mut nonce_bytes = [0u8; 12];
-            OsRng.fill_bytes(&mut nonce_bytes);
+            SysRng
+                .try_fill_bytes(&mut nonce_bytes)
+                .expect("OS randomness unavailable");
             let nonce = ChaNonce::from(nonce_bytes);
 
             let ciphertext = cipher
@@ -130,13 +138,17 @@ fn encrypt_content_sync(
         }
         EncryptionAlgorithm::XChaCha20Poly1305 => {
             let mut salt = [0u8; 16];
-            OsRng.fill_bytes(&mut salt);
+            SysRng
+                .try_fill_bytes(&mut salt)
+                .expect("OS randomness unavailable");
             let derived = derive_key_material(key, &salt);
 
             let cipher = XChaCha20Poly1305::new_from_slice(&*derived)
                 .map_err(|_| "failed to initialise cipher".to_string())?;
             let mut nonce_bytes = [0u8; 24];
-            OsRng.fill_bytes(&mut nonce_bytes);
+            SysRng
+                .try_fill_bytes(&mut nonce_bytes)
+                .expect("OS randomness unavailable");
             let nonce = XNonce::from(nonce_bytes);
 
             let ciphertext = cipher
@@ -169,22 +181,14 @@ fn encrypt_content_sync(
             let hk = Hkdf::<Sha256>::new(None, key.as_bytes());
             // Seed material is passphrase-derived secret data; Zeroizing wipes
             // the buffers on drop so they do not linger on the heap/stack.
-            let mut d_bytes = Zeroizing::new([0u8; 32]);
-            let mut z_bytes = Zeroizing::new([0u8; 32]);
-            hk.expand(b"ml-kem-768-keygen-d", &mut *d_bytes)
+            let mut seed = Zeroizing::new(Seed::default());
+            hk.expand(b"ml-kem-768-keygen-d", &mut seed[..32])
                 .map_err(|e| format!("HKDF expand error (d): {e}"))?;
-            hk.expand(b"ml-kem-768-keygen-z", &mut *z_bytes)
+            hk.expand(b"ml-kem-768-keygen-z", &mut seed[32..])
                 .map_err(|e| format!("HKDF expand error (z): {e}"))?;
-            let d: B32 = (*d_bytes).into();
-            let z: B32 = (*z_bytes).into();
-            let (_, ek) = MlKem768::generate_deterministic(&d, &z);
-
-            // Encapsulate using OsRng — `encapsulate(&mut OsRng)` passes OS entropy as the
-            // ephemeral `m` value (FIPS 203 §6.2), so two encryptions with the same passphrase
-            // produce computationally unlinkable (kem_ct, shared_secret) pairs.
-            let (kem_ct, shared_secret) = ek
-                .encapsulate(&mut OsRng)
-                .map_err(|_| "ML-KEM-768 encapsulation failed".to_string())?;
+            let dk = DecapsulationKey::<MlKem768>::from_seed(*seed);
+            // The getrandom feature supplies fresh OS entropy for each encapsulation.
+            let (kem_ct, shared_secret) = dk.encapsulation_key().encapsulate();
 
             // Derive AES-256-GCM key from the KEM shared secret via HKDF.
             let hk2 = Hkdf::<Sha256>::new(None, &shared_secret);
@@ -195,7 +199,9 @@ fn encrypt_content_sync(
             let cipher = Aes256Gcm::new_from_slice(&*aes_key)
                 .map_err(|_| "failed to initialise AES cipher".to_string())?;
             let mut nonce_bytes = [0u8; 12];
-            OsRng.fill_bytes(&mut nonce_bytes);
+            SysRng
+                .try_fill_bytes(&mut nonce_bytes)
+                .expect("OS randomness unavailable");
             let nonce = AesNonce::from(nonce_bytes);
             let aes_ciphertext = cipher
                 .encrypt(&nonce, text.as_bytes())
@@ -310,15 +316,12 @@ pub fn decrypt_content(content: &StoredContent, key: Option<&str>) -> Result<Str
                         // New ML-KEM-768 format: kem_ct_b64|aes_ct_b64|aes_nonce_b64
                         let hk = Hkdf::<Sha256>::new(None, key_str.as_bytes());
                         // Passphrase-derived seed material — wiped on drop.
-                        let mut d_bytes = Zeroizing::new([0u8; 32]);
-                        let mut z_bytes = Zeroizing::new([0u8; 32]);
-                        hk.expand(b"ml-kem-768-keygen-d", &mut *d_bytes)
+                        let mut seed = Zeroizing::new(Seed::default());
+                        hk.expand(b"ml-kem-768-keygen-d", &mut seed[..32])
                             .map_err(|_| DecryptError::InvalidKey)?;
-                        hk.expand(b"ml-kem-768-keygen-z", &mut *z_bytes)
+                        hk.expand(b"ml-kem-768-keygen-z", &mut seed[32..])
                             .map_err(|_| DecryptError::InvalidKey)?;
-                        let d: B32 = (*d_bytes).into();
-                        let z: B32 = (*z_bytes).into();
-                        let (dk, _) = MlKem768::generate_deterministic(&d, &z);
+                        let dk = DecapsulationKey::<MlKem768>::from_seed(*seed);
 
                         let kem_ct_bytes = BASE64_STANDARD
                             .decode(parts[0])
@@ -329,9 +332,7 @@ pub fn decrypt_content(content: &StoredContent, key: Option<&str>) -> Result<Str
                             .map_err(|_| DecryptError::InvalidKey)?;
                         let kem_ct: Ciphertext<MlKem768> = kem_ct_arr.into();
 
-                        let shared_secret = dk
-                            .decapsulate(&kem_ct)
-                            .map_err(|_| DecryptError::InvalidKey)?;
+                        let shared_secret = dk.decapsulate(&kem_ct);
 
                         let hk2 = Hkdf::<Sha256>::new(None, &shared_secret);
                         let mut aes_key = Zeroizing::new([0u8; 32]);

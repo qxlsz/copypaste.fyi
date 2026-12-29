@@ -483,10 +483,12 @@ fn read_os_clipboard() -> io::Result<String> {
 }
 
 fn generate_agent_key() -> String {
-    use rand::rngs::OsRng;
-    use rand::RngCore;
+    use rand::rngs::SysRng;
+    use rand::TryRng;
     let mut bytes = [0u8; 32];
-    OsRng.fill_bytes(&mut bytes);
+    SysRng
+        .try_fill_bytes(&mut bytes)
+        .expect("OS randomness unavailable");
     data_encoding::BASE64URL_NOPAD.encode(&bytes)
 }
 

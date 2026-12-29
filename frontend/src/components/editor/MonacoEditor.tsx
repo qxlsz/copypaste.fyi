@@ -113,10 +113,7 @@ export const MonacoEditor = ({
   }, []);
 
   useEffect(() => {
-    if (isMobile) {
-      setEditorModule(null);
-      return;
-    }
+    if (isMobile) return;
 
     let cancelled = false;
     Promise.all([import("@monaco-editor/react"), import("./monacoEnvironment")])
@@ -184,7 +181,7 @@ export const MonacoEditor = ({
     });
   }, []);
 
-  if (!editorModule) {
+  if (isMobile || !editorModule) {
     if (readOnly) {
       return (
         <pre
@@ -276,7 +273,7 @@ export const MonacoEditor = ({
         acceptSuggestionOnEnter: "off",
         tabCompletion: "off",
         wordBasedSuggestions: "off",
-        hover: { enabled: false },
+        hover: { enabled: "off" },
         // contextmenu: false prevents Monaco's IDE-specific context menu;
         // the browser's native context menu (copy/paste/select-all) still works.
         contextmenu: false,

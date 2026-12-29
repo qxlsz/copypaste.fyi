@@ -391,10 +391,8 @@ pub fn parse_duration_minutes(input: &str) -> Option<u64> {
         (rest, 60)
     } else if let Some(rest) = s.strip_suffix('d') {
         (rest, 60 * 24)
-    } else if let Some(rest) = s.strip_suffix('w') {
-        (rest, 60 * 24 * 7)
     } else {
-        return None;
+        (s.strip_suffix('w')?, 60 * 24 * 7)
     };
     value
         .trim()

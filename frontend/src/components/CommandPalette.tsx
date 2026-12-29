@@ -31,15 +31,9 @@ const CommandPaletteOverlay = ({
   actions,
   onSelect,
 }: CommandPaletteOverlayProps) => {
-  const [mounted, setMounted] = useState(false);
   const panelRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
-
-  useEffect(() => {
-    setMounted(true);
-    return () => setMounted(false);
-  }, []);
 
   // Focus management: remember the trigger, focus the input on open, and
   // restore focus to the trigger when the palette closes.
@@ -84,7 +78,7 @@ const CommandPaletteOverlay = ({
     }
   };
 
-  if (!isOpen || !mounted) return null;
+  if (!isOpen || typeof document === "undefined") return null;
 
   return createPortal(
     <div

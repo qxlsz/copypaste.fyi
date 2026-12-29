@@ -27,7 +27,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
-use rand::Rng;
+use rand::RngExt;
 
 use super::api_keys::{
     ApiKeyStoreOpenError, OwnerBearerToken, RateLimiter, RequireAdminAuth,
@@ -1097,13 +1097,13 @@ async fn auth_login_api(
     // Compute pubkey hash
     let mut hasher = Sha256::new();
     hasher.update(pubkey_bytes);
-    let pubkey_hash = format!("{:x}", hasher.finalize());
+    let pubkey_hash = hex::encode(hasher.finalize());
 
     // Generate and persist the session token (24 h expiry, in-memory store).
     // The token authorises the user-scoped endpoints (`/api/user/*`,
     // `/api/workspaces/*`) via the `RequireUserSession` request guard.
-    let token = rand::thread_rng()
-        .sample_iter(&rand::distributions::Alphanumeric)
+    let token = rand::rng()
+        .sample_iter(&rand::distr::Alphanumeric)
         .take(64)
         .map(char::from)
         .collect::<String>();
@@ -1221,9 +1221,9 @@ async fn auth_google_api(
     let mut hasher = Sha256::new();
     hasher.update(b"google:");
     hasher.update(sub.as_bytes());
-    let pubkey_hash = format!("{:x}", hasher.finalize());
-    let token = rand::thread_rng()
-        .sample_iter(&rand::distributions::Alphanumeric)
+    let pubkey_hash = hex::encode(hasher.finalize());
+    let token = rand::rng()
+        .sample_iter(&rand::distr::Alphanumeric)
         .take(64)
         .map(char::from)
         .collect::<String>();
@@ -2552,7 +2552,7 @@ async fn create_paste_internal(
         let payload_digest = {
             let mut hasher = Sha256::new();
             hasher.update(&ciphertext_bytes);
-            format!("{:x}", hasher.finalize())
+            hex::encode(hasher.finalize())
         };
         StoredContent::Stego {
             algorithm,
@@ -2587,14 +2587,14 @@ async fn create_paste_internal(
 
     // Handle live paste ownership token
     let (is_live, owner_token_hash, plaintext_token) = if body.live {
-        let token: String = rand::thread_rng()
-            .sample_iter(&rand::distributions::Alphanumeric)
+        let token: String = rand::rng()
+            .sample_iter(&rand::distr::Alphanumeric)
             .take(64)
             .map(char::from)
             .collect();
         let mut hasher = Sha256::new();
         hasher.update(token.as_bytes());
-        let hash = format!("{:x}", hasher.finalize());
+        let hash = hex::encode(hasher.finalize());
         (true, Some(hash), Some(token))
     } else {
         (false, None, None)
@@ -4913,7 +4913,7 @@ mod tests {
         let raw = BASE64_STANDARD.decode(&ciphertext_b64).unwrap();
         let mut hasher = Sha256::new();
         hasher.update(&raw);
-        let computed = format!("{:x}", hasher.finalize());
+        let computed = hex::encode(hasher.finalize());
         assert_eq!(computed, expected_digest);
     }
 
@@ -6311,7 +6311,7 @@ mod tests {
         // The stored hash must be the SHA-256 hex of the plaintext token
         let mut hasher = Sha256::new();
         hasher.update(plaintext_token.as_bytes());
-        let expected_hash = format!("{:x}", hasher.finalize());
+        let expected_hash = hex::encode(hasher.finalize());
         assert_eq!(
             stored_hash, expected_hash,
             "owner_token_hash must be SHA-256 of plaintext token"

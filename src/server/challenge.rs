@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use rand::{rngs::OsRng, RngCore};
+use rand::{rngs::SysRng, TryRng};
 use rocket::{
     http::Status,
     request::{FromRequest, Outcome},
@@ -46,7 +46,9 @@ impl ChallengeStore {
 
     pub fn issue(&self) -> String {
         let mut bytes = [0u8; 24];
-        OsRng.fill_bytes(&mut bytes);
+        SysRng
+            .try_fill_bytes(&mut bytes)
+            .expect("OS randomness unavailable");
         let token = URL_SAFE_NO_PAD.encode(bytes);
         let expires = current_timestamp() + TTL_SECS;
         if let Ok(mut map) = self.tickets.lock() {

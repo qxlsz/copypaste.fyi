@@ -38,16 +38,16 @@ echo "[4/9] Running cargo fmt --check"
 cargo fmt --all -- --check
 
 echo "[5/9] Running cargo clippy"
-cargo clippy --all-targets --all-features -- -D warnings
+cargo clippy --locked --all-targets --all-features -- -D warnings
 
 echo "[6/9] Building release binaries"
-cargo build --release --all-targets
+cargo build --locked --release --all-targets
 
 echo "[7/9] Running cargo nextest"
-cargo nextest run --workspace --all-features
+cargo nextest run --locked --workspace --all-features
 
 echo "[8/9] Generating coverage report"
-cargo llvm-cov nextest --workspace --all-features --fail-under-lines 75 --lcov --output-path coverage/lcov.info
+cargo llvm-cov nextest --locked --workspace --all-features --fail-under-lines 75 --lcov --output-path coverage/lcov.info
 
 echo "[9/9] Running frontend lint/test/build"
 (

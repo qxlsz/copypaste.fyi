@@ -1,29 +1,31 @@
-# syntax=docker/dockerfile:1.4
+# syntax=docker/dockerfile:1
 
 # ─── Stage 1: Build frontend ──────────────────────────────────────────────────
-FROM node:22-slim AS frontend
+FROM node:26.13.0-trixie-slim AS frontend
 WORKDIR /app/frontend
 COPY frontend/package*.json ./
 COPY frontend/scripts/ ./scripts/
-RUN npm ci --prefer-offline
+RUN --mount=type=cache,target=/root/.npm CI=true npm ci --prefer-offline
 COPY frontend/ ./
 RUN npm run build
 
 # ─── Stage 2: Build Rust binary ───────────────────────────────────────────────
-FROM rust:1.89-bookworm AS builder
+# Bootstrap from a tag available on both amd64 and arm64.
+FROM rust:1.100.0-trixie AS builder
+ENV RUSTUP_TOOLCHAIN=1.101.0
+RUN rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
 WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 COPY src/ ./src/
 COPY static/ ./static/
 # Frontend dist overlays static/dist; skills in static/ stay for include_str!.
 COPY --from=frontend /app/frontend/dist ./static/dist/
-# Cache deps layer
-RUN cargo build --release --locked --bin copypaste
+RUN --mount=type=cache,target=/usr/local/cargo/registry cargo build --release --locked --bin copypaste
 # Prepare /data with correct ownership for distroless nonroot (UID 65532)
 RUN mkdir -p /data && chown 65532:65532 /data && chmod 0700 /data
 
 # ─── Stage 3: Runtime (distroless — no shell, runs as nonroot UID 65532) ─────
-FROM gcr.io/distroless/cc-debian12:nonroot AS runtime
+FROM gcr.io/distroless/cc-debian13:nonroot AS runtime
 COPY --from=builder --chown=65532:65532 /app/target/release/copypaste /usr/local/bin/copypaste
 COPY --from=builder --chown=65532:65532 /app/static /app/static
 COPY --from=builder /data /data

@@ -5,12 +5,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use argon2::{
-    password_hash::{rand_core::OsRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
+    password_hash::{phc::PasswordHash, PasswordHasher, PasswordVerifier},
     Argon2,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use nanoid::nanoid;
-use rand::Rng;
+use rand::RngExt;
 use rocket::{
     http::Status,
     request::{FromRequest, Outcome},
@@ -113,7 +113,7 @@ impl Default for RateLimiter {
 
 // ── Scope ────────────────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ApiScope {
     Read,
@@ -640,8 +640,8 @@ fn current_ts() -> i64 {
 }
 
 fn generate_api_key() -> String {
-    let bytes: Vec<u8> = rand::thread_rng()
-        .sample_iter(&rand::distributions::Standard)
+    let bytes: Vec<u8> = rand::rng()
+        .sample_iter(&rand::distr::StandardUniform)
         .take(32)
         .collect();
     format!("cp_{}", URL_SAFE_NO_PAD.encode(&bytes))
@@ -673,9 +673,8 @@ fn argon2_instance() -> Argon2<'static> {
 }
 
 fn hash_key(key: &str) -> Result<String, String> {
-    let salt = SaltString::generate(&mut OsRng);
     argon2_instance()
-        .hash_password(key.as_bytes(), &salt)
+        .hash_password(key.as_bytes())
         .map(|h| h.to_string())
         .map_err(|e| e.to_string())
 }

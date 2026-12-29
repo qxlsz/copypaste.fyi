@@ -10,7 +10,7 @@ export const pageBucket = (pathname: string): string => {
 };
 
 export const collectVisit = (pathname: string): void => {
-  let referrerHost = "";
+  let referrerHost: string;
   try {
     referrerHost = document.referrer ? new URL(document.referrer).host : "";
   } catch {

@@ -123,8 +123,9 @@ export const PasteFormPage = () => {
     const state = location.state as ForkState | null;
     return isPasteFormat(state?.format) ? state.format : "plain_text";
   });
-  const formatLocked = useRef(isPasteFormat((location.state as ForkState | null)?.format));
-  const [autoFormat, setAutoFormat] = useState(!formatLocked.current);
+  const [autoFormat, setAutoFormat] = useState(
+    () => !isPasteFormat((location.state as ForkState | null)?.format),
+  );
   const [retentionMinutes, setRetentionMinutes] = useState<number>(1440);
   const [encryption, setEncryption] = useState<EncryptionAlgorithm>("none");
   const [encryptionKey, setEncryptionKey] = useState("");
@@ -168,14 +169,12 @@ export const PasteFormPage = () => {
     updateContent(next, window.matchMedia?.("(max-width: 768px)").matches);
   };
 
-  useEffect(() => {
-    if (formatLocked.current) return;
-    const sniffed = sniffFormatFromText(content);
-    if (sniffed && sniffed !== format) {
-      setFormat(sniffed);
-      setAutoFormat(true);
-    }
-  }, [content, format]);
+  // Preserve the last detected format when the next edit has no clear match.
+  const sniffedFormat = useMemo(
+    () => (autoFormat ? sniffFormatFromText(content) : null),
+    [autoFormat, content],
+  );
+  if (sniffedFormat && sniffedFormat !== format) setFormat(sniffedFormat);
 
   const stats = composerStats(content);
 
@@ -188,7 +187,6 @@ export const PasteFormPage = () => {
     if (filename) {
       const sniffed = sniffFormat(filename);
       if (sniffed) {
-        formatLocked.current = true;
         setAutoFormat(false);
         setFormat(sniffed);
       }
@@ -338,6 +336,7 @@ export const PasteFormPage = () => {
     if (!key) return;
     setEncryptionKey(key);
     if (encryption === "none") {
+      setOptionsOpen(true);
       setEncryption("aes256_gcm");
     }
     toast.message("Secure 256-bit encryption key generated", {
@@ -347,6 +346,7 @@ export const PasteFormPage = () => {
 
   const toggleEncryption = () => {
     if (encryption === "none") {
+      setOptionsOpen(true);
       setEncryption("aes256_gcm");
       if (!encryptionKey) {
         const key = createSecureEncryptionKey();
@@ -505,16 +505,9 @@ export const PasteFormPage = () => {
     }
   };
 
-  useEffect(() => {
-    if (requiresKey) setOptionsOpen(true);
-  }, [requiresKey]);
-
   // Render the QR code lazily — only once the toggle is opened.
   useEffect(() => {
-    if (!shareLink || !showQr) {
-      setQrDataUrl(null);
-      return;
-    }
+    if (!shareLink || !showQr) return;
     let cancelled = false;
     void import("qrcode")
       .then((QRCode) => QRCode.toDataURL(shareLink, { margin: 1, width: 160 }))
@@ -613,7 +606,10 @@ export const PasteFormPage = () => {
               </button>
               <button
                 type="button"
-                onClick={() => setShowQr((open) => !open)}
+                onClick={() => {
+                  setQrDataUrl(null);
+                  setShowQr((open) => !open);
+                }}
                 aria-pressed={showQr}
                 className={`inline-flex h-12 items-center justify-center gap-2 rounded-md px-3 text-sm sm:h-11 ${
                   showQr ? "bg-text text-background" : "bg-muted text-text"
@@ -686,6 +682,7 @@ export const PasteFormPage = () => {
                 onClick={() => {
                   setShareUrl(null);
                   setShowQr(false);
+                  setQrDataUrl(null);
                 }}
                 className="inline-flex h-12 flex-1 items-center justify-center rounded-md bg-muted text-sm font-medium sm:h-11"
               >
@@ -885,7 +882,6 @@ export const PasteFormPage = () => {
                 label={autoFormat ? "Format · auto" : "Format"}
                 value={format}
                 onChange={(value) => {
-                  formatLocked.current = true;
                   setAutoFormat(false);
                   setFormat(value as PasteFormat);
                 }}

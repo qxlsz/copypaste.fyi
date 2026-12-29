@@ -34,6 +34,28 @@ afterEach(() => {
 });
 
 describe("memory-only authentication", () => {
+  it("signs a challenge with the generated Ed25519 key", async () => {
+    const { webcrypto } = await import("node:crypto");
+    vi.stubGlobal("crypto", webcrypto);
+    const challenge = "test challenge";
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(Response.json({ challenge }))
+      .mockResolvedValueOnce(Response.json({ token: "test", pubkeyHash: "demo" }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const { privkey, pubkey } = await useAuth.getState().generateKeys();
+    await useAuth.getState().login(privkey);
+    const proof = JSON.parse(fetchMock.mock.calls[1][1].body);
+    expect(proof.pubkey).toBe(pubkey);
+    const publicKey = await crypto.subtle.importKey(
+      "raw", Uint8Array.from(atob(pubkey), (c) => c.charCodeAt(0)), "Ed25519", false, ["verify"],
+    );
+    expect(await crypto.subtle.verify(
+      "Ed25519", publicKey, Uint8Array.from(atob(proof.signature), (c) => c.charCodeAt(0)),
+      new TextEncoder().encode(challenge),
+    )).toBe(true);
+  });
+
   it("does not persist the user, private key, or bearer token", () => {
     useAuth.setState({ user: mockUser, token: "session-token" });
 

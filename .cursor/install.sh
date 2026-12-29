@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Idempotent Cloud Agent bootstrap for copypaste.fyi.
 # Prepares the Rust backend and the React/Vite frontend so the CI jobs in
-# AGENTS.md (Rust 1.89 fmt/clippy/nextest/coverage, Node 22 frontend) run
+# AGENTS.md (Rust 1.101 fmt/clippy/nextest/coverage, Node 22.24.0 or 26.13.0 frontend) run
 # without further setup. The OCaml verifier is optional and not required for
 # the core backend + frontend development flow.
 set -euo pipefail
@@ -9,8 +9,8 @@ set -euo pipefail
 ROOT="$(cd -- "$(dirname "${BASH_SOURCE[0]}")/.." &>/dev/null && pwd)"
 cd "$ROOT"
 
-# CI pins Rust 1.89.0 (see AGENTS.md). rustup ships in the base image.
-RUST_VERSION=1.89.0
+# CI pins Rust 1.101.0 (see AGENTS.md). rustup ships in the base image.
+RUST_VERSION=1.101.0
 CARGO_BIN="${CARGO_HOME:-$HOME/.cargo}/bin"
 mkdir -p "$CARGO_BIN"
 
@@ -33,7 +33,7 @@ fi
 
 echo "[install] Fetching Rust dependencies and warming the build cache"
 cargo fetch --locked
-cargo build --workspace --all-targets --all-features
+cargo build --locked --workspace --all-targets --all-features
 
 echo "[install] Installing frontend dependencies"
 # CI=true matches the frontend CI job and skips the Playwright browser download

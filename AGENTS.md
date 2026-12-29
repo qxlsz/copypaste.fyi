@@ -22,7 +22,7 @@ Encryption is **server-side**. Never call it E2E, client-side, or zero-knowledge
 
 ## Stack
 
-Rust 1.89 / Rocket 0.5 · React 19 / Vite 7 / TypeScript · OCaml 5.2 verifier · Fly `app` + `crypto-verifier` on separate VMs · Vercel for `frontend/` · one `copypaste` binary (`serve`, `send`, `healthcheck`, `config init`).
+Rust 1.101.0 (minimum 1.89) / Rocket 0.5 · React 19 / Vite 8 / TypeScript · OCaml 5.5.2 verifier · Fly `app` + `crypto-verifier` on separate VMs · Vercel for `frontend/` · one `copypaste` binary (`serve`, `send`, `healthcheck`, `config init`).
 
 ## Grok workflow (every change)
 
@@ -41,7 +41,7 @@ Auto Research is **manual** (`workflow_dispatch` only). It writes a competitor b
 
 ## CI jobs
 
-`.github/workflows/ci.yml` — Rust **1.89.0**, Node **22**:
+`.github/workflows/ci.yml` — Rust **1.101.0** with a locked **1.89.0** compatibility check, Node **22.24.0** and **26.13.0**:
 
 | Job | Command |
 |---|---|

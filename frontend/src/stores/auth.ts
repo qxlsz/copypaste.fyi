@@ -45,8 +45,8 @@ export const useAuth = create<AuthState>()((set, get) => ({
 
   generateKeys: async () => {
     try {
-      const privkey = ed25519.utils.randomPrivateKey();
-      const pubkey = await ed25519.getPublicKey(privkey);
+      const privkey = ed25519.utils.randomSecretKey();
+      const pubkey = await ed25519.getPublicKeyAsync(privkey);
       const createdAt = Date.now();
 
       return {
@@ -58,6 +58,7 @@ export const useAuth = create<AuthState>()((set, get) => ({
       if (import.meta.env.DEV) console.error("Key generation failed:", error);
       throw new Error(
         `Key generation failed: ${error instanceof Error ? error.message : "Unknown error"}`,
+        { cause: error },
       );
     }
   },
@@ -76,7 +77,7 @@ export const useAuth = create<AuthState>()((set, get) => ({
       );
 
       // Verify the public key matches the private key
-      const derivedPubkey = await ed25519.getPublicKey(privkeyBytes);
+      const derivedPubkey = await ed25519.getPublicKeyAsync(privkeyBytes);
 
       return derivedPubkey.every((byte, i) => byte === pubkeyBytes[i]);
     } catch (error) {
@@ -175,7 +176,7 @@ export const useAuth = create<AuthState>()((set, get) => ({
 
       // Validate the key is valid for Ed25519
       try {
-        const pubkey = await ed25519.getPublicKey(privkeyBytes);
+        const pubkey = await ed25519.getPublicKeyAsync(privkeyBytes);
 
         return {
           pubkey: btoa(String.fromCharCode(...pubkey)),
@@ -188,6 +189,7 @@ export const useAuth = create<AuthState>()((set, get) => ({
       if (import.meta.env.DEV) console.error("Key import failed:", error);
       throw new Error(
         `Key import failed: ${error instanceof Error ? error.message : "Unknown error"}`,
+        { cause: error },
       );
     }
   },
@@ -209,15 +211,15 @@ export const useAuth = create<AuthState>()((set, get) => ({
               .split("")
               .map((c) => c.charCodeAt(0)),
           )
-        : ed25519.utils.randomPrivateKey();
+        : ed25519.utils.randomSecretKey();
 
-      const pubkeyBytes = await ed25519.getPublicKey(privkeyBytes);
+      const pubkeyBytes = await ed25519.getPublicKeyAsync(privkeyBytes);
       const pubkey = btoa(String.fromCharCode(...pubkeyBytes));
 
       const { challenge } = await fetchAuthChallenge();
 
       const challengeBytes = new TextEncoder().encode(challenge);
-      const signatureBytes = await ed25519.sign(challengeBytes, privkeyBytes);
+      const signatureBytes = await ed25519.signAsync(challengeBytes, privkeyBytes);
       const signature = btoa(String.fromCharCode(...signatureBytes));
 
       const { token, pubkeyHash } = await loginWithSignature(

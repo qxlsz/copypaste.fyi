@@ -4,7 +4,7 @@ export const getInitialTheme = (): "light" | "dark" => {
   if (typeof window === "undefined") {
     return "light";
   }
-  let stored: string | null = null;
+  let stored: string | null;
   try {
     stored = window.localStorage.getItem(STORAGE_KEY);
   } catch {

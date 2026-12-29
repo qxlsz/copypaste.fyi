@@ -21,9 +21,6 @@ fi
 echo "📦 Installing dependencies..."
 opam install . --deps-only --yes --with-test
 
-echo "🔨 Installing Dune..."
-opam install dune --yes
-
 echo "🏗️  Building project..."
 opam exec -- dune build
 
@@ -34,21 +31,10 @@ echo "🐳 Building Docker image..."
 docker build -t crypto-verifier-test .
 
 echo "🧪 Testing Docker container..."
-docker run -d --name crypto-verifier-test -p 8001:8001 crypto-verifier-test
+container=$(docker run -d -p 127.0.0.1:8001:8001 crypto-verifier-test)
+trap 'docker rm -f "$container" >/dev/null' EXIT
 sleep 5
 
-# Test health endpoint
-if curl -f http://localhost:8001/health; then
-    echo "✅ Health check passed!"
-else
-    echo "❌ Health check failed!"
-    docker stop crypto-verifier-test
-    docker rm crypto-verifier-test
-    exit 1
-fi
-
-# Cleanup
-docker stop crypto-verifier-test
-docker rm crypto-verifier-test
+PORT=8001 bash test.sh
 
 echo "🎉 Local OCaml CI completed successfully!"

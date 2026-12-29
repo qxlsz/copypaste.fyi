@@ -189,7 +189,6 @@ export const PasteViewPage = () => {
   // Prefer the fragment; accept legacy `?key=` links only as input. API
   // requests always carry the key in X-Paste-Key, never in their URL.
   const key = parseHashKey(location.hash) ?? legacyQueryKey;
-  const [enteredKey, setEnteredKey] = useState(() => key ?? "");
 
   useEffect(() => {
     if (!legacyQueryKey) return;
@@ -231,13 +230,9 @@ export const PasteViewPage = () => {
     launchAgent(agent, openPrompt(`${window.location.origin}/p/${id}`));
   }, [openAgent, id, location.hash, location.pathname, location.search, navigate]);
 
-  useEffect(() => {
-    setEnteredKey(key ?? "");
-  }, [id, key]);
-
   const handleKeySubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    const trimmed = enteredKey.trim();
+    const trimmed = String(new FormData(event.currentTarget).get("pasteKey") ?? "").trim();
     if (trimmed) {
       const sanitizedSearch = new URLSearchParams(location.search);
       sanitizedSearch.delete("key");
@@ -392,10 +387,11 @@ export const PasteViewPage = () => {
                 encryption key
               </label>
               <input
+                key={location.key}
                 id="pasteKey"
                 type="password"
-                value={enteredKey}
-                onChange={(event) => setEnteredKey(event.target.value)}
+                name="pasteKey"
+                defaultValue={key ?? ""}
                 autoCapitalize="none"
                 autoComplete="off"
                 autoCorrect="off"

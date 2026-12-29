@@ -18,22 +18,14 @@ export default defineConfig(({ mode }) => {
     build: {
       sourcemap: false,
       chunkSizeWarningLimit: 1000,
-      rollupOptions: {
+      rolldownOptions: {
         output: {
-          manualChunks(id) {
-            if (id.includes("node_modules/monaco-editor") || id.includes("@monaco-editor")) {
-              return "monaco";
-            }
-            if (id.includes("node_modules/qrcode")) {
-              return "qr";
-            }
-            if (
-              id.includes("node_modules/react-dom") ||
-              id.includes("node_modules/react/") ||
-              id.includes("node_modules/react-router")
-            ) {
-              return "react";
-            }
+          codeSplitting: {
+            groups: [
+              { name: "monaco", test: /node_modules\/(?:@monaco-editor|monaco-editor)\// },
+              { name: "qr", test: /node_modules\/qrcode\// },
+              { name: "react", test: /node_modules\/(?:react|react-dom|react-router(?:-dom)?)\// },
+            ],
           },
         },
       },

@@ -110,7 +110,7 @@ const jsonFetch = async <T>(input: RequestInfo, init?: RequestInit): Promise<T> 
   } catch (error) {
     clearTimeout(timeoutId);
     if (error instanceof Error && error.name === "AbortError") {
-      throw new Error("Request timed out. Please check if the backend is running.");
+      throw new Error("Request timed out. Please check if the backend is running.", { cause: error });
     }
     throw error;
   }

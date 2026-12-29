@@ -29,6 +29,266 @@ pub struct RedisPersistenceAdapter {
     key_prefix: String,
 }
 
+#[derive(Deserialize)]
+struct RedisResponse<T> {
+    result: Option<T>,
+    error: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+enum RedisOperation {
+    Save,
+    Load,
+    Delete,
+}
+
+impl RedisOperation {
+    fn error(self, key: &str, message: impl Into<String>) -> PersistenceError {
+        match self {
+            Self::Save => PersistenceError::Save(key.to_string(), message.into()),
+            Self::Load => PersistenceError::Load(key.to_string(), message.into()),
+            Self::Delete => PersistenceError::Delete(key.to_string(), message.into()),
+        }
+    }
+}
+
+impl RedisPersistenceAdapter {
+    pub fn from_env() -> Result<Arc<dyn PersistenceAdapter>, String> {
+        let base_url = required_unicode_env("UPSTASH_REDIS_REST_URL")?;
+        let token = required_unicode_env("UPSTASH_REDIS_REST_TOKEN")?;
+        let key_prefix = match env::var(KEY_PREFIX_ENV) {
+            Ok(value) => value,
+            Err(env::VarError::NotPresent) => DEFAULT_KEY_PREFIX.to_string(),
+            Err(env::VarError::NotUnicode(_)) => {
+                return Err(format!("{KEY_PREFIX_ENV} must contain valid Unicode"));
+            }
+        };
+
+        let base_url = validate_base_url(&base_url)?;
+        if token.is_empty()
+            || token.len() > 4096
+            || !token.as_bytes().iter().all(|byte| byte.is_ascii_graphic())
+        {
+            return Err(
+                "UPSTASH_REDIS_REST_TOKEN must be a non-empty visible-ASCII token".to_string(),
+            );
+        }
+        if key_prefix.len() > MAX_KEY_PREFIX_BYTES
+            || !key_prefix
+                .as_bytes()
+                .iter()
+                .all(|byte| byte.is_ascii_graphic())
+        {
+            return Err(format!(
+                "{KEY_PREFIX_ENV} must contain at most {MAX_KEY_PREFIX_BYTES} visible-ASCII bytes"
+            ));
+        }
+
+        let client = Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(REQUEST_TIMEOUT)
+            // Never forward the Redis authorization header or command body to
+            // a different origin through an HTTP redirect.
+            .redirect(Policy::none())
+            .build()
+            .map_err(|error| format!("failed to build Redis HTTP client: {error}"))?;
+
+        let adapter = RedisPersistenceAdapter {
+            client,
+            base_url,
+            token,
+            key_prefix,
+        };
+
+        Ok(Arc::new(adapter))
+    }
+
+    fn key(&self, id: &str) -> String {
+        format!("{}{}", self.key_prefix, id)
+    }
+
+    async fn execute_command<T: DeserializeOwned>(
+        &self,
+        command: Vec<Value>,
+        key: &str,
+        operation: RedisOperation,
+    ) -> Result<Option<T>, PersistenceError> {
+        // Upstash accepts the entire Redis command as a JSON array at the base
+        // REST endpoint. In particular, paste JSON must remain in the HTTPS
+        // request body and must never become part of a request target or log.
+        let response = self
+            .client
+            .post(&self.base_url)
+            .header("Authorization", format!("Bearer {}", self.token))
+            .json(&command)
+            .send()
+            .await
+            .map_err(|error| operation.error(key, error.to_string()))?;
+
+        let status = response.status();
+        if !status.is_success() {
+            return Err(operation.error(key, format!("Redis command failed with HTTP {status}")));
+        }
+        let body = read_bounded_body(response)
+            .await
+            .map_err(|error| operation.error(key, error))?;
+
+        let body: RedisResponse<T> = serde_json::from_slice(&body)
+            .map_err(|error| operation.error(key, error.to_string()))?;
+
+        if body.error.is_some() {
+            // Do not copy the provider's message into logs: command errors can
+            // echo arguments, and arguments may contain paste content.
+            return Err(operation.error(key, "Redis command returned an error"));
+        }
+
+        Ok(body.result)
+    }
+
+    async fn get_value(&self, key: &str) -> Result<Option<String>, PersistenceError> {
+        self.execute_command(vec![json!("GET"), json!(key)], key, RedisOperation::Load)
+            .await
+    }
+
+    async fn delete_key(&self, key: &str) -> Result<(), PersistenceError> {
+        let _: Option<u64> = self
+            .execute_command(vec![json!("DEL"), json!(key)], key, RedisOperation::Delete)
+            .await?;
+        Ok(())
+    }
+}
+
+fn required_unicode_env(name: &'static str) -> Result<String, String> {
+    match env::var(name) {
+        Ok(value) => Ok(value),
+        Err(env::VarError::NotPresent) => Err(format!("{name} missing")),
+        Err(env::VarError::NotUnicode(_)) => Err(format!("{name} must contain valid Unicode")),
+    }
+}
+
+fn validate_base_url(value: &str) -> Result<String, String> {
+    let trimmed = value.trim().trim_end_matches('/');
+    let parsed =
+        Url::parse(trimmed).map_err(|_| "UPSTASH_REDIS_REST_URL is invalid".to_string())?;
+    let loopback_http = parsed.scheme() == "http"
+        && parsed.host_str().is_some_and(|host| {
+            host.eq_ignore_ascii_case("localhost")
+                || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+        });
+    if (parsed.scheme() != "https" && !loopback_http)
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.path() != "/"
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(
+            "UPSTASH_REDIS_REST_URL must be a clean HTTPS origin (HTTP is allowed only on loopback) with no credentials, path, query, or fragment".to_string(),
+        );
+    }
+    Ok(trimmed.to_string())
+}
+
+async fn read_bounded_body(mut response: Response) -> Result<Vec<u8>, String> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
+    {
+        return Err("Redis response exceeded size limit".to_string());
+    }
+
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| format!("failed to read Redis response: {error}"))?
+    {
+        if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+            return Err("Redis response exceeded size limit".to_string());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+#[async_trait]
+impl PersistenceAdapter for RedisPersistenceAdapter {
+    async fn save(&self, id: &str, paste: &StoredPaste) -> Result<(), PersistenceError> {
+        let key = self.key(id);
+        let serialized = serde_json::to_string(paste)
+            .map_err(|error| PersistenceError::Save(id.to_string(), error.to_string()))?;
+
+        let ttl_seconds = paste.expires_at.map(|expires_at| {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or_default();
+            expires_at - now
+        });
+
+        if ttl_seconds.is_some_and(|ttl| ttl <= 0) {
+            // Never turn an already-expired record into an unbounded SET.
+            let _: Option<u64> = self
+                .execute_command(vec![json!("DEL"), json!(&key)], &key, RedisOperation::Save)
+                .await?;
+            Ok(())
+        } else if let Some(ttl) = ttl_seconds {
+            let result: Option<String> = self
+                .execute_command(
+                    vec![
+                        json!("SETEX"),
+                        json!(&key),
+                        // Redis command arguments are strings in Upstash's
+                        // JSON-body form (and in the local REST shim).
+                        json!((ttl as u64).to_string()),
+                        json!(&serialized),
+                    ],
+                    &key,
+                    RedisOperation::Save,
+                )
+                .await?;
+            expect_ok_result(&key, result)
+        } else {
+            let result: Option<String> = self
+                .execute_command(
+                    vec![json!("SET"), json!(&key), json!(&serialized)],
+                    &key,
+                    RedisOperation::Save,
+                )
+                .await?;
+            expect_ok_result(&key, result)
+        }
+    }
+
+    async fn load(&self, id: &str) -> Result<Option<StoredPaste>, PersistenceError> {
+        let key = self.key(id);
+        if let Some(value) = self.get_value(&key).await? {
+            let paste: StoredPaste = serde_json::from_str(&value)
+                .map_err(|error| PersistenceError::Load(id.to_string(), error.to_string()))?;
+            Ok(Some(paste))
+        } else {
+            Ok(None)
+        }
+    }
+
+    async fn delete(&self, id: &str) -> Result<(), PersistenceError> {
+        let key = self.key(id);
+        self.delete_key(&key).await
+    }
+}
+
+fn expect_ok_result(key: &str, result: Option<String>) -> Result<(), PersistenceError> {
+    if result.as_deref() == Some("OK") {
+        Ok(())
+    } else {
+        Err(PersistenceError::Save(
+            key.to_string(),
+            "Redis save did not return OK".to_string(),
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -331,265 +591,5 @@ mod tests {
         ] {
             assert!(validate_base_url(invalid).is_err(), "accepted {invalid}");
         }
-    }
-}
-
-#[derive(Deserialize)]
-struct RedisResponse<T> {
-    result: Option<T>,
-    error: Option<String>,
-}
-
-#[derive(Clone, Copy)]
-enum RedisOperation {
-    Save,
-    Load,
-    Delete,
-}
-
-impl RedisOperation {
-    fn error(self, key: &str, message: impl Into<String>) -> PersistenceError {
-        match self {
-            Self::Save => PersistenceError::Save(key.to_string(), message.into()),
-            Self::Load => PersistenceError::Load(key.to_string(), message.into()),
-            Self::Delete => PersistenceError::Delete(key.to_string(), message.into()),
-        }
-    }
-}
-
-impl RedisPersistenceAdapter {
-    pub fn from_env() -> Result<Arc<dyn PersistenceAdapter>, String> {
-        let base_url = required_unicode_env("UPSTASH_REDIS_REST_URL")?;
-        let token = required_unicode_env("UPSTASH_REDIS_REST_TOKEN")?;
-        let key_prefix = match env::var(KEY_PREFIX_ENV) {
-            Ok(value) => value,
-            Err(env::VarError::NotPresent) => DEFAULT_KEY_PREFIX.to_string(),
-            Err(env::VarError::NotUnicode(_)) => {
-                return Err(format!("{KEY_PREFIX_ENV} must contain valid Unicode"));
-            }
-        };
-
-        let base_url = validate_base_url(&base_url)?;
-        if token.is_empty()
-            || token.len() > 4096
-            || !token.as_bytes().iter().all(|byte| byte.is_ascii_graphic())
-        {
-            return Err(
-                "UPSTASH_REDIS_REST_TOKEN must be a non-empty visible-ASCII token".to_string(),
-            );
-        }
-        if key_prefix.len() > MAX_KEY_PREFIX_BYTES
-            || !key_prefix
-                .as_bytes()
-                .iter()
-                .all(|byte| byte.is_ascii_graphic())
-        {
-            return Err(format!(
-                "{KEY_PREFIX_ENV} must contain at most {MAX_KEY_PREFIX_BYTES} visible-ASCII bytes"
-            ));
-        }
-
-        let client = Client::builder()
-            .connect_timeout(CONNECT_TIMEOUT)
-            .timeout(REQUEST_TIMEOUT)
-            // Never forward the Redis authorization header or command body to
-            // a different origin through an HTTP redirect.
-            .redirect(Policy::none())
-            .build()
-            .map_err(|error| format!("failed to build Redis HTTP client: {error}"))?;
-
-        let adapter = RedisPersistenceAdapter {
-            client,
-            base_url,
-            token,
-            key_prefix,
-        };
-
-        Ok(Arc::new(adapter))
-    }
-
-    fn key(&self, id: &str) -> String {
-        format!("{}{}", self.key_prefix, id)
-    }
-
-    async fn execute_command<T: DeserializeOwned>(
-        &self,
-        command: Vec<Value>,
-        key: &str,
-        operation: RedisOperation,
-    ) -> Result<Option<T>, PersistenceError> {
-        // Upstash accepts the entire Redis command as a JSON array at the base
-        // REST endpoint. In particular, paste JSON must remain in the HTTPS
-        // request body and must never become part of a request target or log.
-        let response = self
-            .client
-            .post(&self.base_url)
-            .header("Authorization", format!("Bearer {}", self.token))
-            .json(&command)
-            .send()
-            .await
-            .map_err(|error| operation.error(key, error.to_string()))?;
-
-        let status = response.status();
-        if !status.is_success() {
-            return Err(operation.error(key, format!("Redis command failed with HTTP {status}")));
-        }
-        let body = read_bounded_body(response)
-            .await
-            .map_err(|error| operation.error(key, error))?;
-
-        let body: RedisResponse<T> = serde_json::from_slice(&body)
-            .map_err(|error| operation.error(key, error.to_string()))?;
-
-        if body.error.is_some() {
-            // Do not copy the provider's message into logs: command errors can
-            // echo arguments, and arguments may contain paste content.
-            return Err(operation.error(key, "Redis command returned an error"));
-        }
-
-        Ok(body.result)
-    }
-
-    async fn get_value(&self, key: &str) -> Result<Option<String>, PersistenceError> {
-        self.execute_command(vec![json!("GET"), json!(key)], key, RedisOperation::Load)
-            .await
-    }
-
-    async fn delete_key(&self, key: &str) -> Result<(), PersistenceError> {
-        let _: Option<u64> = self
-            .execute_command(vec![json!("DEL"), json!(key)], key, RedisOperation::Delete)
-            .await?;
-        Ok(())
-    }
-}
-
-fn required_unicode_env(name: &'static str) -> Result<String, String> {
-    match env::var(name) {
-        Ok(value) => Ok(value),
-        Err(env::VarError::NotPresent) => Err(format!("{name} missing")),
-        Err(env::VarError::NotUnicode(_)) => Err(format!("{name} must contain valid Unicode")),
-    }
-}
-
-fn validate_base_url(value: &str) -> Result<String, String> {
-    let trimmed = value.trim().trim_end_matches('/');
-    let parsed =
-        Url::parse(trimmed).map_err(|_| "UPSTASH_REDIS_REST_URL is invalid".to_string())?;
-    let loopback_http = parsed.scheme() == "http"
-        && parsed.host_str().is_some_and(|host| {
-            host.eq_ignore_ascii_case("localhost")
-                || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
-        });
-    if (parsed.scheme() != "https" && !loopback_http)
-        || parsed.host_str().is_none()
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
-        || parsed.path() != "/"
-        || parsed.query().is_some()
-        || parsed.fragment().is_some()
-    {
-        return Err(
-            "UPSTASH_REDIS_REST_URL must be a clean HTTPS origin (HTTP is allowed only on loopback) with no credentials, path, query, or fragment".to_string(),
-        );
-    }
-    Ok(trimmed.to_string())
-}
-
-async fn read_bounded_body(mut response: Response) -> Result<Vec<u8>, String> {
-    if response
-        .content_length()
-        .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
-    {
-        return Err("Redis response exceeded size limit".to_string());
-    }
-
-    let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|error| format!("failed to read Redis response: {error}"))?
-    {
-        if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
-            return Err("Redis response exceeded size limit".to_string());
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body)
-}
-
-#[async_trait]
-impl PersistenceAdapter for RedisPersistenceAdapter {
-    async fn save(&self, id: &str, paste: &StoredPaste) -> Result<(), PersistenceError> {
-        let key = self.key(id);
-        let serialized = serde_json::to_string(paste)
-            .map_err(|error| PersistenceError::Save(id.to_string(), error.to_string()))?;
-
-        let ttl_seconds = paste.expires_at.map(|expires_at| {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or_default();
-            expires_at - now
-        });
-
-        if ttl_seconds.is_some_and(|ttl| ttl <= 0) {
-            // Never turn an already-expired record into an unbounded SET.
-            let _: Option<u64> = self
-                .execute_command(vec![json!("DEL"), json!(&key)], &key, RedisOperation::Save)
-                .await?;
-            Ok(())
-        } else if let Some(ttl) = ttl_seconds {
-            let result: Option<String> = self
-                .execute_command(
-                    vec![
-                        json!("SETEX"),
-                        json!(&key),
-                        // Redis command arguments are strings in Upstash's
-                        // JSON-body form (and in the local REST shim).
-                        json!((ttl as u64).to_string()),
-                        json!(&serialized),
-                    ],
-                    &key,
-                    RedisOperation::Save,
-                )
-                .await?;
-            expect_ok_result(&key, result)
-        } else {
-            let result: Option<String> = self
-                .execute_command(
-                    vec![json!("SET"), json!(&key), json!(&serialized)],
-                    &key,
-                    RedisOperation::Save,
-                )
-                .await?;
-            expect_ok_result(&key, result)
-        }
-    }
-
-    async fn load(&self, id: &str) -> Result<Option<StoredPaste>, PersistenceError> {
-        let key = self.key(id);
-        if let Some(value) = self.get_value(&key).await? {
-            let paste: StoredPaste = serde_json::from_str(&value)
-                .map_err(|error| PersistenceError::Load(id.to_string(), error.to_string()))?;
-            Ok(Some(paste))
-        } else {
-            Ok(None)
-        }
-    }
-
-    async fn delete(&self, id: &str) -> Result<(), PersistenceError> {
-        let key = self.key(id);
-        self.delete_key(&key).await
-    }
-}
-
-fn expect_ok_result(key: &str, result: Option<String>) -> Result<(), PersistenceError> {
-    if result.as_deref() == Some("OK") {
-        Ok(())
-    } else {
-        Err(PersistenceError::Save(
-            key.to_string(),
-            "Redis save did not return OK".to_string(),
-        ))
     }
 }
