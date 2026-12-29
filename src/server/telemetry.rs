@@ -237,6 +237,11 @@ impl TelemetryStore {
         self.notify.subscribe()
     }
 
+    /// Wake SSE telemetry subscribers when store inventory changes (e.g. paste revoked).
+    pub fn notify_change(&self) {
+        let _ = self.notify.send(());
+    }
+
     /// Observe an HTTP request duration and coarse status class.
     pub fn observe_http_request(&self, duration: Duration, status_code: u16) {
         self.observe_http_request_at(duration, status_code, current_timestamp());
@@ -738,7 +743,16 @@ impl Fairing for TelemetryFairing {
 
     async fn on_response<'r>(&self, request: &'r Request<'_>, response: &mut Response<'r>) {
         // Long-lived SSE streams would artificially distort request latency percentiles.
-        if request.uri().path().as_str() == "/api/stats/stream" {
+        let path = request.uri().path().as_str();
+        let is_sse = path == "/api/stats/stream"
+            || (path.starts_with("/api/streams/") && path.ends_with("/events"))
+            || (path.starts_with("/api/channels/") && path.ends_with("/stream"))
+            || (path == "/mcp"
+                && request
+                    .headers()
+                    .get("Accept")
+                    .any(|v| v.contains("text/event-stream")));
+        if is_sse {
             return;
         }
         let start = request.local_cache(|| RequestStart(Instant::now()));

@@ -176,7 +176,10 @@ async fn cli_clip_live_prints_url_before_eof_and_streams_to_sse_client() {
         sse_raw.contains("noindex"),
         "missing noindex header: {sse_raw}"
     );
-    assert!(sse_raw.contains("chunk-alpha"), "missing chunk 1: {sse_raw}");
+    assert!(
+        sse_raw.contains("chunk-alpha"),
+        "missing chunk 1: {sse_raw}"
+    );
     assert!(sse_raw.contains("chunk-beta"), "missing chunk 2: {sse_raw}");
     assert!(sse_raw.contains("event:done") || sse_raw.contains("event: done"));
 
@@ -201,7 +204,10 @@ async fn cli_clip_live_prints_url_before_eof_and_streams_to_sse_client() {
         .json()
         .await
         .expect("frozen paste json");
-    assert_eq!(frozen["content"], "chunk-alpha\n\x1b[32mchunk-beta\x1b[0m\n");
+    assert_eq!(
+        frozen["content"],
+        "chunk-alpha\n\x1b[32mchunk-beta\x1b[0m\n"
+    );
 
     shutdown.notify();
 }

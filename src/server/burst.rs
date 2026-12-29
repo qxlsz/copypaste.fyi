@@ -299,10 +299,25 @@ mod tests {
             );
         }
 
-        // Authenticated token callers bypass completely even at 100x burst
+        // Authenticated token callers (including scoped ephemeral cpt_ tokens) bypass completely.
+        let scoped =
+            WritePrincipal::EphemeralToken(crate::server::tokens::AuthenticatedScopedToken {
+                id: "tok_test".to_string(),
+                scopes: vec![
+                    crate::server::tokens::TokenScope::Read,
+                    crate::server::tokens::TokenScope::Write,
+                    crate::server::tokens::TokenScope::Channel,
+                ],
+                label: Some("agent".to_string()),
+                expires_at: 2_000_000_000,
+            });
         for _ in 0..50 {
             assert_eq!(
                 defense.check_write_at(&WritePrincipal::StaticToken, "203.0.113.10", false, base),
+                BurstDecision::Allow
+            );
+            assert_eq!(
+                defense.check_write_at(&scoped, "203.0.113.10", false, base),
                 BurstDecision::Allow
             );
         }

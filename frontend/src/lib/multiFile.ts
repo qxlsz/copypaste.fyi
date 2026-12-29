@@ -75,11 +75,17 @@ export const isSafeImageEntry = (entry: BundleFileEntry): boolean =>
 
 /**
  * Parse a paste body if it conforms to `application/vnd.copypaste.bundle+json`.
+ * Supports both the self-describing client envelope (`mediaType` + `files[].name`)
+ * and the typed server/MCP bundle schema (`contentType === BUNDLE_MEDIA_TYPE` + `files[].path`).
  * Returns `null` for ordinary JSON or text pastes.
  */
-export const parseMultiFileBundle = (raw: string): MultiFileBundle | null => {
+export const parseMultiFileBundle = (
+  raw: string,
+  contentType?: string,
+): MultiFileBundle | null => {
   const trimmed = raw.trim();
-  if (!trimmed.startsWith("{") || !trimmed.includes(BUNDLE_MEDIA_TYPE)) {
+  const hasExplicitType = contentType === BUNDLE_MEDIA_TYPE;
+  if (!trimmed.startsWith("{") || (!hasExplicitType && !trimmed.includes(BUNDLE_MEDIA_TYPE))) {
     return null;
   }
 
@@ -93,7 +99,7 @@ export const parseMultiFileBundle = (raw: string): MultiFileBundle | null => {
   if (!parsed || typeof parsed !== "object") return null;
   const obj = parsed as Record<string, unknown>;
   const mediaType = obj.mediaType ?? obj.type ?? obj.bundle;
-  if (mediaType !== BUNDLE_MEDIA_TYPE) return null;
+  if (!hasExplicitType && mediaType !== BUNDLE_MEDIA_TYPE) return null;
   if (!Array.isArray(obj.files) || obj.files.length === 0 || obj.files.length > MAX_BUNDLE_FILES) {
     return null;
   }
@@ -104,7 +110,13 @@ export const parseMultiFileBundle = (raw: string): MultiFileBundle | null => {
     if (!item || typeof item !== "object") return null;
     const rec = item as Record<string, unknown>;
     if (typeof rec.content !== "string") return null;
-    const name = sanitizeFileName(typeof rec.name === "string" ? rec.name : "", i);
+    const rawName =
+      typeof rec.name === "string"
+        ? rec.name
+        : typeof rec.path === "string"
+          ? rec.path
+          : "";
+    const name = sanitizeFileName(rawName, i);
 
     const encoding = rec.encoding === "base64" ? "base64" : "utf-8";
     const mimeType = typeof rec.mimeType === "string" ? rec.mimeType.toLowerCase() : undefined;
@@ -129,9 +141,10 @@ export const parseMultiFileBundle = (raw: string): MultiFileBundle | null => {
       continue;
     }
 
+    const rawFormat = typeof rec.format === "string" ? rec.format : rec.language;
     const explicitFormat =
-      typeof rec.format === "string" && VALID_FORMATS.has(rec.format)
-        ? (rec.format as PasteFormat)
+      typeof rawFormat === "string" && VALID_FORMATS.has(rawFormat)
+        ? (rawFormat as PasteFormat)
         : undefined;
     files.push({
       name,

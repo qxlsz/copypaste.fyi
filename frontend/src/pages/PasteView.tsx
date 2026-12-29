@@ -253,14 +253,10 @@ function Reader() {
   const handleCopyLineLink = async (range: LineRange) => {
     if (!id) return;
     const base = publicPasteUrl(`${window.location.origin}/p/${id}`);
-    const nextHash = buildLineAnchorHash(location.hash, range);
-    // Strip any legacy `key=` param if still present in hash.
-    const cleanHash = nextHash.replace(/(?:^#|&)key=[^&]*/gu, "");
-    const safeHash = cleanHash
-      ? cleanHash.startsWith("#")
-        ? cleanHash
-        : `#${cleanHash.replace(/^&/u, "")}`
-      : `#${formatLineRange(range)}`;
+    // Strip any `zk`, `k`, or `key` secret params before composing the line anchor.
+    const cleanBaseHash = stripZkHash(location.hash);
+    const nextHash = buildLineAnchorHash(cleanBaseHash ? `#${cleanBaseHash}` : "", range);
+    const safeHash = nextHash || `#${formatLineRange(range)}`;
     const url = `${base}${safeHash}`;
     try {
       await navigator.clipboard.writeText(url);
@@ -271,18 +267,18 @@ function Reader() {
   };
 
   // Immediately scrub `#zk=`, `#k=`, `#key=`, and `?key=` from the URL bar
-  // before any network fetch so secrets never remain in history or referrers.
+  // before any network fetch so secrets never remain in history or referrers,
+  // while preserving composable `#L` line anchors (e.g. `#zk=v1.<key>&L=2-5` -> `#L2-L5`).
   useEffect(() => {
     if (suppliedKey === undefined && suppliedZkKey === null) return;
     const query = new URLSearchParams(location.search);
     query.delete("key");
-    const fragment = new URLSearchParams(stripZkHash(location.hash));
-    fragment.delete("key");
+    const cleanedHash = stripZkHash(location.hash);
     navigate(
       {
         pathname: location.pathname,
         search: query.toString(),
-        hash: fragment.toString(),
+        hash: cleanedHash ? `#${cleanedHash}` : "",
       },
       { replace: true },
     );
@@ -429,9 +425,10 @@ function Reader() {
   const clientExpired = useHasExpired(data?.expiresAt);
   const displayContent = isZeroKnowledge ? (zkDecrypted?.text ?? "") : (data?.content ?? "");
   const displayFormat = isZeroKnowledge ? (zkDecrypted?.format ?? "plain_text") : (data?.format ?? "plain_text");
+  const displayContentType = isZeroKnowledge ? zkDecrypted?.contentType : data?.contentType;
   const detectedBundle = useMemo(
-    () => (displayContent ? parseMultiFileBundle(displayContent) : null),
-    [displayContent],
+    () => (displayContent ? parseMultiFileBundle(displayContent, displayContentType) : null),
+    [displayContent, displayContentType],
   );
   const detectedDiff = useMemo(
     () => (!detectedBundle && displayContent ? isUnifiedDiff(displayContent) : false),

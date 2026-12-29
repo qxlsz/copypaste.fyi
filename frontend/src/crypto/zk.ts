@@ -57,6 +57,7 @@ export class ZkCryptoError extends Error {
 export interface ZkEncryptOptions {
   passphrase?: string;
   iterations?: number;
+  contentType?: string;
 }
 
 export interface ZkEncryptResult {
@@ -69,6 +70,7 @@ export interface ZkDecryptResult {
   text: string;
   format: PasteFormat;
   mode: ZkMode;
+  contentType?: string;
 }
 
 const VALID_FORMATS = new Set<PasteFormat>([
@@ -335,7 +337,14 @@ export const encryptZeroKnowledge = async (
   const iv = bytesToBase64Url(ivBytes);
 
   const passphrase = options.passphrase?.trim() ? options.passphrase : undefined;
-  const payloadBytes = toArrayBuffer(new TextEncoder().encode(JSON.stringify({ text, format })));
+  const innerPayload: { text: string; format: PasteFormat; content_type?: string } = {
+    text,
+    format,
+  };
+  if (options.contentType) {
+    innerPayload.content_type = options.contentType;
+  }
+  const payloadBytes = toArrayBuffer(new TextEncoder().encode(JSON.stringify(innerPayload)));
 
   let cryptoKey: CryptoKey;
   let aad: ArrayBuffer;
@@ -496,11 +505,17 @@ export const decryptZeroKnowledge = async (
     typeof rawFormat === "string" && VALID_FORMATS.has(rawFormat as PasteFormat)
       ? (rawFormat as PasteFormat)
       : "plain_text";
+  const rawContentType = (payload as Record<string, unknown>).content_type;
+  const contentType =
+    typeof rawContentType === "string" && rawContentType.trim().length > 0
+      ? rawContentType
+      : undefined;
 
   return {
     text: (payload as { text: string }).text,
     format,
     mode: envelope.mode,
+    ...(contentType ? { contentType } : {}),
   };
 };
 
@@ -529,13 +544,68 @@ export const parseZkFragment = (hash: string): string | null => {
   }
 };
 
-/** Remove `zk` and `k` parameters from a URL hash while preserving unrelated params. */
+/**
+ * Remove `zk`, `k`, and `key` secret parameters from a URL hash while cleanly
+ * preserving unrelated parameters and composable `#L` line anchors
+ * (e.g. `#zk=v1.<key>&L=2-5` -> `L2-L5`, `#L2-L5&zk=v1.<key>` -> `L2-L5`).
+ */
 export const stripZkHash = (hash: string): string => {
   if (!hash) return "";
-  const params = new URLSearchParams(hash.replace(/^#/, ""));
-  params.delete("zk");
-  params.delete("k");
-  return params.toString();
+  const raw = hash.replace(/^#/u, "").trim();
+  if (!raw) return "";
+
+  const kept: string[] = [];
+  let lineRange: { start: number; end: number } | null = null;
+
+  for (const part of raw.split("&")) {
+    if (!part) continue;
+    const eq = part.indexOf("=");
+    if (eq === -1) {
+      const standalone = /^L(\d+)(?:-L?(\d+))?$/iu.exec(part);
+      if (standalone) {
+        const a = Number(standalone[1]);
+        const b = standalone[2] ? Number(standalone[2]) : a;
+        if (Number.isSafeInteger(a) && a >= 1 && Number.isSafeInteger(b) && b >= 1) {
+          lineRange = a <= b ? { start: a, end: b } : { start: b, end: a };
+          continue;
+        }
+      }
+      kept.push(part);
+      continue;
+    }
+    const name = decodeURIComponent(part.slice(0, eq));
+    if (name === "zk" || name === "k" || name === "key") {
+      continue;
+    }
+    if (name === "L" || name === "l") {
+      const value = decodeURIComponent(part.slice(eq + 1));
+      const match = /^L?(\d+)(?:-L?(\d+))?$/iu.exec(value);
+      if (match) {
+        const a = Number(match[1]);
+        const b = match[2] ? Number(match[2]) : a;
+        if (Number.isSafeInteger(a) && a >= 1 && Number.isSafeInteger(b) && b >= 1) {
+          lineRange = a <= b ? { start: a, end: b } : { start: b, end: a };
+          continue;
+        }
+      }
+    }
+    kept.push(part);
+  }
+
+  if (lineRange) {
+    if (kept.length === 0) {
+      return lineRange.start === lineRange.end
+        ? `L${lineRange.start}`
+        : `L${lineRange.start}-L${lineRange.end}`;
+    }
+    const rangeParam =
+      lineRange.start === lineRange.end
+        ? `${lineRange.start}`
+        : `${lineRange.start}-${lineRange.end}`;
+    kept.push(`L=${rangeParam}`);
+  }
+
+  return kept.join("&");
 };
 
 /** Build a canonical `/p/<id>#zk=v1.<key>` URL where the key lives ONLY in the `#fragment`. */

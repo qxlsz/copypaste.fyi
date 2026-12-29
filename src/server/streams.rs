@@ -22,11 +22,18 @@ use subtle::ConstantTimeEq;
 use tokio::sync::{broadcast, RwLock};
 use utoipa::ToSchema;
 
-use crate::{PasteFormat, PasteMetadata, SharedPasteStore, StoredContent, StoredPaste};
+use crate::{
+    MetricEventKind, PasteFormat, PasteMetadata, SharedPasteStore, StoredContent, StoredPaste,
+};
 
 use super::api_keys::RequireWriteAuth;
-use super::challenge::RequireCreateChallenge;
+use super::burst::SharedBurstDefense;
+use super::challenge::{RequireCreateChallenge, SharedChallengeStore};
+use super::handlers::{
+    check_adaptive_burst, record_metric_event, ChallengeHeader, ClientKey, ClientMetricSource,
+};
 use super::rate_limit::{CreateRateLimit, ReadRateLimit};
+use super::telemetry::SharedTelemetry;
 
 /// Default TTL for a live stream (30 minutes).
 pub const DEFAULT_STREAM_TTL_SECONDS: u64 = 1_800;
@@ -400,13 +407,40 @@ fn sanitize_title(raw: Option<String>) -> Result<Option<String>, (Status, Json<S
 }
 
 #[post("/api/streams", data = "<body>")]
-pub async fn create_stream_api(
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn create_stream_api(
     _rate: CreateRateLimit,
     _challenge: RequireCreateChallenge,
-    _auth: RequireWriteAuth,
+    auth: RequireWriteAuth,
     streams: &State<SharedStreamStore>,
+    paste_store: &State<SharedPasteStore>,
+    telemetry: &State<SharedTelemetry>,
+    burst: &State<SharedBurstDefense>,
+    challenges: &State<SharedChallengeStore>,
+    client: ClientKey,
+    challenge_header: ChallengeHeader,
+    metric_source: ClientMetricSource,
     body: Option<Result<Json<CreateStreamRequest>, rocket::serde::json::Error<'_>>>,
 ) -> StreamResult<CreateStreamResponse> {
+    if check_adaptive_burst(
+        burst.inner(),
+        challenges.inner(),
+        paste_store.inner(),
+        telemetry.inner(),
+        &auth.0,
+        &client.0,
+        challenge_header.0.as_deref(),
+        metric_source.0,
+    )
+    .await
+    .is_err()
+    {
+        return Err(err_json(
+            Status::TooManyRequests,
+            "burst_throttled",
+            "Too many rapid requests. Slow down and retry.",
+        ));
+    }
     let req = match body {
         None => CreateStreamRequest::default(),
         Some(Ok(json)) => json.into_inner(),
@@ -496,6 +530,14 @@ pub async fn create_stream_api(
             tx,
         },
     );
+
+    record_metric_event(
+        paste_store.inner(),
+        telemetry.inner(),
+        MetricEventKind::Create,
+        metric_source.0,
+    )
+    .await;
 
     Ok(Json(CreateStreamResponse {
         view_url: format!("/s/{id}"),
@@ -647,11 +689,13 @@ pub async fn append_stream_api(
 }
 
 #[post("/api/streams/<id>/close", data = "<body>")]
-pub async fn close_stream_api(
+pub(super) async fn close_stream_api(
     id: String,
     token: StreamTokenHeader,
     streams: &State<SharedStreamStore>,
     paste_store: &State<SharedPasteStore>,
+    telemetry: &State<SharedTelemetry>,
+    metric_source: ClientMetricSource,
     body: Option<Result<Json<CloseStreamRequest>, rocket::serde::json::Error<'_>>>,
 ) -> StreamResult<CloseStreamResponse> {
     if !is_valid_stream_id(&id) {
@@ -747,7 +791,10 @@ pub async fn close_stream_api(
             created_at: now,
             expires_at: Some(expires_at),
             burn_after_reading: false,
-            metadata: PasteMetadata::default(),
+            metadata: PasteMetadata {
+                client_kind: Some(metric_source.0.as_str().to_string()),
+                ..Default::default()
+            },
             bundle: None,
             bundle_parent: None,
             bundle_label: None,
@@ -760,6 +807,13 @@ pub async fn close_stream_api(
         };
         match paste_store.create_paste(stored).await {
             Ok(paste_id) => {
+                record_metric_event(
+                    paste_store.inner(),
+                    telemetry.inner(),
+                    MetricEventKind::Create,
+                    metric_source.0,
+                )
+                .await;
                 let paste_url = format!("/p/{paste_id}");
                 (Some(paste_id), Some(paste_url))
             }
@@ -990,9 +1044,28 @@ pub async fn head_stream_page(id: String, streams: &State<SharedStreamStore>) ->
     }
 }
 
+/// Request guard marking `/s/<id>` as serving the bundled SPA shell so `Cors`
+/// preserves strict private headers while allowing same-origin SPA scripts.
+pub struct StreamSpaShell;
+
+#[rocket::async_trait]
+impl<'r> FromRequest<'r> for StreamSpaShell {
+    type Error = ();
+
+    async fn from_request(req: &'r Request<'_>) -> Outcome<Self, Self::Error> {
+        if super::embedded::has_spa_frontend() {
+            req.local_cache(|| super::cors::ServedSpaShell(true));
+        }
+        Outcome::Success(Self)
+    }
+}
+
 #[get("/s/<_id>")]
-pub async fn show_stream_page(_id: String) -> rocket::response::content::RawHtml<String> {
-    rocket::response::content::RawHtml(include_str!("../../static/index.html").to_string())
+pub async fn show_stream_page(
+    _id: String,
+    _spa: StreamSpaShell,
+) -> rocket::response::content::RawHtml<String> {
+    rocket::response::content::RawHtml(super::embedded::resolve_index_html())
 }
 
 #[cfg(test)]
@@ -1098,7 +1171,10 @@ mod tests {
         assert_eq!(closed.status, StreamStatus::Ended);
         assert_eq!(closed.bytes_written, 21);
         let paste_id = closed.paste_id.expect("frozen paste id");
-        assert_eq!(closed.paste_url.as_deref(), Some(format!("/p/{paste_id}").as_str()));
+        assert_eq!(
+            closed.paste_url.as_deref(),
+            Some(format!("/p/{paste_id}").as_str())
+        );
 
         // 6. Appending after close returns 409 Conflict
         let after_close = client

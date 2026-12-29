@@ -47,11 +47,11 @@ use super::burst::{AdaptiveBurstDefense, BurstDecision, SharedBurstDefense};
 use super::challenge::{RequireCreateChallenge, SharedChallengeStore};
 use super::channels::{ChannelStore, SharedChannelStore};
 use super::claim_codes::{ClaimCodeStore, SharedClaimCodeStore};
-use super::cors::{api_preflight, Cors};
+use super::cors::{api_preflight, Cors, ServedSpaShell};
 use super::crypto::{decrypt_content, encrypt_content, DecryptError};
 use super::embedded::{
-    embedded_view_css, resolve_asset, resolve_index_html, static_dir_override, EmbeddedAsset,
-    EmbeddedRootAsset,
+    embedded_view_css, has_spa_frontend, resolve_asset, resolve_index_html, static_dir_override,
+    EmbeddedAsset, EmbeddedRootAsset,
 };
 use super::models::{
     AdminDeletePasteResponse, AdminPasteMetadataResponse, AnchorRequest, AnchorResponse, ApiError,
@@ -75,7 +75,7 @@ use super::typed_content::{
     TypedBundle, CONTENT_TYPE_BUNDLE,
 };
 
-struct ClientKey(String);
+pub(super) struct ClientKey(pub(super) String);
 
 #[rocket::async_trait]
 impl<'r> FromRequest<'r> for ClientKey {
@@ -943,7 +943,7 @@ async fn stats_stream_api(
     }
 }
 
-async fn record_metric_event(
+pub(super) async fn record_metric_event(
     store: &SharedPasteStore,
     telemetry: &SharedTelemetry,
     event: MetricEventKind,
@@ -953,7 +953,7 @@ async fn record_metric_event(
     telemetry.record_event(event, source);
 }
 
-struct ChallengeHeader(Option<String>);
+pub(super) struct ChallengeHeader(pub(super) Option<String>);
 
 #[rocket::async_trait]
 impl<'r> FromRequest<'r> for ChallengeHeader {
@@ -1025,7 +1025,7 @@ impl From<(Status, String)> for PlainErrorWithRetry {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn check_adaptive_burst(
+pub(super) async fn check_adaptive_burst(
     burst: &SharedBurstDefense,
     challenges: &SharedChallengeStore,
     store: &SharedPasteStore,
@@ -1054,7 +1054,7 @@ async fn check_adaptive_burst(
     }
 }
 
-struct ClientMetricSource(MetricSource);
+pub(super) struct ClientMetricSource(pub(super) MetricSource);
 
 #[rocket::async_trait]
 impl<'r> FromRequest<'r> for ClientMetricSource {
@@ -2409,6 +2409,38 @@ fn authenticated_owner(auth: &RequireWriteAuth) -> Option<String> {
     }
 }
 
+/// Request guard marking whether the browser explicitly requested HTML navigation
+/// and notifying `Cors` when a private route serves the bundled React SPA shell.
+struct BrowserHtmlNavigation {
+    wants_html: bool,
+    mark_spa: bool,
+}
+
+#[rocket::async_trait]
+impl<'r> FromRequest<'r> for BrowserHtmlNavigation {
+    type Error = ();
+
+    async fn from_request(req: &'r Request<'_>) -> Outcome<Self, Self::Error> {
+        let wants_html = req
+            .headers()
+            .get("Accept")
+            .any(|v| v.to_ascii_lowercase().contains("text/html"));
+        let has_legacy_params = req.headers().get_one("X-Paste-Key").is_some()
+            || req.uri().query().is_some_and(|q| {
+                q.segments()
+                    .any(|(k, _)| matches!(k, "key" | "code" | "attest" | "read"))
+            });
+        let mark_spa = wants_html && !has_legacy_params && has_spa_frontend();
+        if mark_spa {
+            req.local_cache(|| ServedSpaShell(true));
+        }
+        Outcome::Success(Self {
+            wants_html,
+            mark_spa,
+        })
+    }
+}
+
 #[utoipa::path(
     get,
     path = "/p/{id}",
@@ -2437,8 +2469,20 @@ async fn show_share(
     query: PasteViewQuery,
     key_header: PasteKeyHeader,
     onion: OnionAccess,
+    nav: BrowserHtmlNavigation,
     _rate: ReadRateLimit,
 ) -> Result<(Status, content::RawHtml<String>), Status> {
+    if nav.wants_html && nav.mark_spa {
+        let status = if !is_valid_paste_id(&id)
+            || request_or_canonical_blocked(blocked, store, &id).await
+            || store.get_paste(&id).await.is_err()
+        {
+            Status::NotFound
+        } else {
+            Status::Ok
+        };
+        return Ok((status, content::RawHtml(resolve_index_html())));
+    }
     show_html_core(
         store,
         telemetry,
@@ -3358,8 +3402,10 @@ async fn create_paste_internal(
     };
 
     // Build metadata
-    let mut metadata = PasteMetadata::default();
-    metadata.is_zero_knowledge = body.zero_knowledge;
+    let mut metadata = PasteMetadata {
+        is_zero_knowledge: body.zero_knowledge,
+        ..Default::default()
+    };
 
     // Handle attestation
     if let Some(attestation_req) = &body.attestation {
@@ -3586,44 +3632,57 @@ async fn create_paste_internal(
 async fn revoke_paste_api(
     _rate: CreateRateLimit,
     store: &State<SharedPasteStore>,
+    telemetry: &State<SharedTelemetry>,
     blocked: &State<BlockedPasteIds>,
     id: String,
     token_header: RevokeTokenHeader,
+    metric_source: ClientMetricSource,
 ) -> Result<Json<RevokePasteResponse>, (Status, Json<ApiError>)> {
-    revoke_paste_core(store, blocked, id, token_header).await
+    revoke_paste_core(store, telemetry, blocked, id, token_header, metric_source.0).await
 }
 
 #[post("/api/pastes/<id>/revoke")]
 async fn revoke_paste_post_api(
     _rate: CreateRateLimit,
     store: &State<SharedPasteStore>,
+    telemetry: &State<SharedTelemetry>,
     blocked: &State<BlockedPasteIds>,
     id: String,
     token_header: RevokeTokenHeader,
+    metric_source: ClientMetricSource,
 ) -> Result<Json<RevokePasteResponse>, (Status, Json<ApiError>)> {
-    revoke_paste_core(store, blocked, id, token_header).await
+    revoke_paste_core(store, telemetry, blocked, id, token_header, metric_source.0).await
 }
 
 async fn revoke_paste_core(
     store: &State<SharedPasteStore>,
+    telemetry: &State<SharedTelemetry>,
     blocked: &State<BlockedPasteIds>,
     id: String,
     token_header: RevokeTokenHeader,
+    source: MetricSource,
 ) -> Result<Json<RevokePasteResponse>, (Status, Json<ApiError>)> {
-    let token = token_header
+    let Some(token) = token_header
         .0
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| {
-            (
-                Status::Forbidden,
-                Json(ApiError::new(
-                    "revoke_token_required",
-                    "Revocation token required (X-Revoke-Token)",
-                )),
-            )
-        })?;
+    else {
+        record_metric_event(
+            store.inner(),
+            telemetry.inner(),
+            MetricEventKind::DeniedRequest,
+            source,
+        )
+        .await;
+        return Err((
+            Status::Forbidden,
+            Json(ApiError::new(
+                "revoke_token_required",
+                "Revocation token required (X-Revoke-Token)",
+            )),
+        ));
+    };
 
     if !is_valid_paste_id(&id) || request_or_canonical_blocked(blocked, store, &id).await {
         return Err(public_paste_absence());
@@ -3642,10 +3701,22 @@ async fn revoke_paste_core(
         }
     };
 
-    verify_revoke_token(&paste, token)?;
+    if let Err(err) = verify_revoke_token(&paste, token) {
+        record_metric_event(
+            store.inner(),
+            telemetry.inner(),
+            MetricEventKind::DeniedRequest,
+            source,
+        )
+        .await;
+        return Err(err);
+    }
 
-    match store.delete_paste(&id).await {
-        Ok(true) => Ok(Json(RevokePasteResponse { id, revoked: true })),
+    match store.revoke_paste(&id, token).await {
+        Ok(true) => {
+            telemetry.notify_change();
+            Ok(Json(RevokePasteResponse { id, revoked: true }))
+        }
         Ok(false) => Err(public_paste_absence()),
         Err(_) => Err((
             Status::ServiceUnavailable,

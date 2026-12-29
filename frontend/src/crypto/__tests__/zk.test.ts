@@ -115,7 +115,26 @@ describe("zero-knowledge client-side WebCrypto", () => {
     expect(parseZkFragment(`#k=${encrypted.key}`)).toBe(encrypted.key);
     expect(parseZkFragment("#zk=too-short")).toBeNull();
     expect(stripZkHash(`#panel=1&zk=v1.${encrypted.key}&k=${encrypted.key}`)).toBe("panel=1");
+    expect(stripZkHash(`#zk=v1.${encrypted.key}&L=2-5`)).toBe("L2-L5");
+    expect(stripZkHash(`#L2-L5&zk=v1.${encrypted.key}`)).toBe("L2-L5");
+    expect(stripZkHash(`#k=${encrypted.key}&L=7`)).toBe("L7");
+    expect(stripZkHash(`#zk=v1.${encrypted.key}&panel=1&L=2-5`)).toBe("panel=1&L=2-5");
     expect(stripZkFragment(url)).toBe("https://www.copypaste.fyi/p/demo-paste-123");
     expect(publicPasteUrl(url)).toBe("https://www.copypaste.fyi/p/demo-paste-123");
+  });
+
+  it("carries optional semantic content_type inside encrypted ZkEnvelopeV1 payload", async () => {
+    const bundleJson = JSON.stringify({
+      files: [{ path: "main.rs", language: "rust", content: "fn main() {}\n" }],
+    });
+    const encrypted = await encryptZeroKnowledge(bundleJson, "json", {
+      contentType: "application/vnd.copypaste.bundle+json",
+    });
+    expect(encrypted.envelope).not.toContain("main.rs");
+    expect(encrypted.envelope).not.toContain("vnd.copypaste.bundle");
+    const decrypted = await decryptZeroKnowledge(encrypted.envelope, encrypted.key);
+    expect(decrypted.text).toBe(bundleJson);
+    expect(decrypted.format).toBe("json");
+    expect(decrypted.contentType).toBe("application/vnd.copypaste.bundle+json");
   });
 });

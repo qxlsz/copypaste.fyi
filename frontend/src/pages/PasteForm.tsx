@@ -528,7 +528,13 @@ export const PasteFormPage = () => {
 
       if (encryptionMode === "zero_knowledge") {
         const passphrase = zkPassphrase.trim() ? zkPassphrase : undefined;
-        const encrypted = await encryptZeroKnowledge(live, resolvedFormat, { passphrase });
+        const encrypted = await encryptZeroKnowledge(live, resolvedFormat, {
+          passphrase,
+          contentType:
+            stagedFilesRef.current.length > 0
+              ? "application/vnd.copypaste.bundle+json"
+              : undefined,
+        });
         if (utf8Bytes(encrypted.envelope) > MAX_PASTE_BYTES) {
           throw new ApiError("Encrypted paste exceeds 1 MiB. Shorten your draft slightly.", 413);
         }

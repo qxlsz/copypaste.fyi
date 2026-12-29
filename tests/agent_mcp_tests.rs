@@ -436,7 +436,9 @@ async fn channels_auth_isolation_and_real_loopback_sse_delivery() {
         assert!(!stored_text.contains("TOP-SECRET-PLAINTEXT-999"));
         assert!(!stored_text.contains("secrets/token.txt"));
         assert!(!stored_text.contains(&zk_key));
-        assert!(stored_text.contains("\"copypaste_zk\":1"));
+        assert!(stored.metadata.is_zero_knowledge);
+        assert!(stored_text.contains("\"v\":1"));
+        assert!(stored_text.contains("\"mode\":\"fragment\""));
 
         // Read back via #zk= URL — bridge strips fragment and decrypts locally
         let zk_read = bridge

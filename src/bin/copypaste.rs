@@ -558,9 +558,10 @@ fn parse_stream_ttl_seconds(ttl: Option<&str>) -> io::Result<Option<u64>> {
             "Stream --ttl must be at least 1m.",
         ));
     }
-    minutes.checked_mul(60).map(Some).ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, "Stream --ttl is too large.")
-    })
+    minutes
+        .checked_mul(60)
+        .map(Some)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Stream --ttl is too large."))
 }
 
 fn split_utf8_prefix(buf: &str, max_bytes: usize) -> (&str, &str) {

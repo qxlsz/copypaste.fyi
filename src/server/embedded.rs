@@ -74,6 +74,17 @@ pub fn lookup_embedded(rel_path: &str) -> Option<&'static [u8]> {
         .map(|index| generated::EMBEDDED_ASSETS[index].1)
 }
 
+/// Returns `true` when an explicit disk SPA (`COPYPASTE_STATIC_DIR/index.html`)
+/// or compile-time embedded SPA (`--features embedded-frontend`) is active.
+pub fn has_spa_frontend() -> bool {
+    if let Some(dir) = static_dir_override() {
+        if dir.join("index.html").is_file() {
+            return true;
+        }
+    }
+    lookup_embedded("index.html").is_some()
+}
+
 /// Resolve the HTML shell for `/`, `/stats`, `/about`, and SPA fallback routes.
 ///
 /// Precedence:

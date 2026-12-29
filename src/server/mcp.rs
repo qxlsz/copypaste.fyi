@@ -804,24 +804,77 @@ impl ToolContext<'_> {
                     self.claim_codes.discard(&digest);
                     return Ok(failure("Claim code not found or expired."));
                 }
+                if paste.metadata.is_zero_knowledge && key.is_some() {
+                    record_metric_event(
+                        self.store,
+                        self.telemetry,
+                        crate::MetricEventKind::DeniedRequest,
+                        crate::MetricSource::Mcp,
+                    )
+                    .await;
+                    return Ok(failure(
+                        "Zero-knowledge pastes decrypt locally; do not send keys.",
+                    ));
+                }
                 let text = match decrypt_content(&paste.content, key) {
                     Ok(text) => text,
                     Err(DecryptError::MissingKey) => {
                         self.claim_codes.record_code_failure(&digest, self.client);
+                        record_metric_event(
+                            self.store,
+                            self.telemetry,
+                            crate::MetricEventKind::DeniedRequest,
+                            crate::MetricSource::Mcp,
+                        )
+                        .await;
                         return Ok(failure("Encrypted. Pass key."));
                     }
                     Err(_) => {
                         self.claim_codes.record_code_failure(&digest, self.client);
+                        record_metric_event(
+                            self.store,
+                            self.telemetry,
+                            crate::MetricEventKind::DeniedRequest,
+                            crate::MetricSource::Mcp,
+                        )
+                        .await;
                         return Ok(failure("Unable to decrypt."));
                     }
                 };
                 if !self.claim_codes.consume(&digest, self.client) {
                     return Ok(failure("Claim code not found or expired."));
                 }
-                if paste.burn_after_reading
-                    && !matches!(self.store.delete_paste(&paste_id).await, Ok(true))
-                {
-                    return Ok(failure("Unable to consume burn paste."));
+                if paste.burn_after_reading {
+                    match self.store.consume_paste(&paste_id).await {
+                        Ok(Some(_)) => {
+                            record_metric_event(
+                                self.store,
+                                self.telemetry,
+                                crate::MetricEventKind::BurnRead,
+                                crate::MetricSource::Mcp,
+                            )
+                            .await;
+                        }
+                        Ok(None) => {
+                            record_metric_event(
+                                self.store,
+                                self.telemetry,
+                                crate::MetricEventKind::DeniedRequest,
+                                crate::MetricSource::Mcp,
+                            )
+                            .await;
+                            return Ok(failure("Claim code not found or expired."));
+                        }
+                        Err(_) => return Ok(failure("Unable to consume burn paste.")),
+                    }
+                } else {
+                    record_metric_event(
+                        self.store,
+                        self.telemetry,
+                        crate::MetricEventKind::Read,
+                        crate::MetricSource::Mcp,
+                    )
+                    .await;
                 }
                 let mut data = json!({
                     "id": paste_id,
@@ -842,6 +895,21 @@ impl ToolContext<'_> {
                 }
                 if !self.limiter.allow_create(self.client) {
                     return Ok(failure("Too many creates. Wait a minute."));
+                }
+                if check_adaptive_burst(
+                    self.burst,
+                    self.challenges,
+                    self.store,
+                    self.telemetry,
+                    self.principal,
+                    self.client,
+                    self.challenge_token,
+                    crate::MetricSource::Mcp,
+                )
+                .await
+                .is_err()
+                {
+                    return Ok(failure("Too many rapid requests. Slow down and retry."));
                 }
                 let ttl_seconds = match args.get("ttl_seconds") {
                     None => None,
@@ -864,7 +932,16 @@ impl ToolContext<'_> {
                     max_messages,
                     label,
                 }) {
-                    Ok(created) => Ok(success(json!(created), None)),
+                    Ok(created) => {
+                        record_metric_event(
+                            self.store,
+                            self.telemetry,
+                            crate::MetricEventKind::Create,
+                            crate::MetricSource::Mcp,
+                        )
+                        .await;
+                        Ok(success(json!(created), None))
+                    }
                     Err(ChannelError::BadRequest(_)) => Err(INVALID_PARAMS),
                     Err(_) => Ok(failure("Unable to create channel.")),
                 }
@@ -1011,6 +1088,18 @@ impl ToolContext<'_> {
                         }
                         Err(_) => failure("Unable to mint alias."),
                     });
+                }
+                if paste.metadata.is_zero_knowledge && key.is_some() {
+                    record_metric_event(
+                        self.store,
+                        self.telemetry,
+                        crate::MetricEventKind::DeniedRequest,
+                        crate::MetricSource::Mcp,
+                    )
+                    .await;
+                    return Ok(failure(
+                        "Zero-knowledge pastes decrypt locally; do not send keys.",
+                    ));
                 }
                 let text = match decrypt_content(&paste.content, key) {
                     Ok(text) => text,

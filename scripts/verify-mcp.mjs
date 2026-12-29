@@ -215,7 +215,7 @@ async function verify(locked) {
       assert.equal(rev.status, 200);
     }
 
-    // Verify local zero-knowledge MCP stdio bridge + WebCrypto interop!
+    // Verify local zero-knowledge MCP stdio bridge + bidirectional WebCrypto ZkEnvelopeV1 interop!
     const stdioEnv = { PATH: process.env.PATH };
     if (locked) stdioEnv.COPYPASTE_AUTH_TOKEN = token;
     const stdioTransport = new StdioClientTransport({
@@ -226,21 +226,29 @@ async function verify(locked) {
     const stdioClient = new Client({ name: "zk-stdio-check", version: "1" });
     await stdioClient.connect(stdioTransport);
     try {
+      const aad = new TextEncoder().encode("copypaste-zk|v1|AES-256-GCM|fragment");
       const zkRes = await stdioClient.callTool({
         name: "create_zk_paste",
-        arguments: { content: "True zero-knowledge WebCrypto payload", claim_code: true },
+        arguments: {
+          content: "True zero-knowledge WebCrypto payload",
+          content_type: "text/plain",
+          claim_code: true,
+        },
       });
       const zk = zkRes.structuredContent;
       assert.equal(zk.zeroKnowledge, true);
-      assert(zk.url.includes("#zk="));
+      assert(zk.url.includes("#zk=v1."));
 
-      // Fetch raw paste from server and verify it is opaque ciphertext AND decryptable via standard WebCrypto!
+      // 1) Rust -> WebCrypto: fetch raw paste from server, verify server marked zeroKnowledge: true,
+      //    verify opaque ZkEnvelopeV1, and decrypt via standard WebCrypto with canonical AAD!
       const rawPaste = await fetch(`${baseUrl}/api/pastes/${zk.id}`).then((r) => r.json());
+      assert.equal(rawPaste.zeroKnowledge, true);
       assert(!rawPaste.content.includes("True zero-knowledge"));
       assert(!rawPaste.content.includes(zk.key));
       const envelope = JSON.parse(rawPaste.content);
-      assert.equal(envelope.copypaste_zk, 1);
+      assert.equal(envelope.v, 1);
       assert.equal(envelope.alg, "AES-256-GCM");
+      assert.equal(envelope.mode, "fragment");
 
       const cryptoKey = await webcrypto.subtle.importKey(
         "raw",
@@ -250,20 +258,81 @@ async function verify(locked) {
         ["decrypt"],
       );
       const ptBuf = await webcrypto.subtle.decrypt(
-        { name: "AES-GCM", iv: b64urlDecode(envelope.iv) },
+        { name: "AES-GCM", iv: b64urlDecode(envelope.iv), additionalData: aad, tagLength: 128 },
         cryptoKey,
         b64urlDecode(envelope.ct),
       );
-      assert.equal(new TextDecoder().decode(ptBuf), "True zero-knowledge WebCrypto payload");
+      const decryptedPayload = JSON.parse(new TextDecoder().decode(ptBuf));
+      assert.equal(decryptedPayload.text, "True zero-knowledge WebCrypto payload");
+      assert.equal(decryptedPayload.format, "plain_text");
+      assert.equal(decryptedPayload.content_type, "text/plain");
 
-      // Also verify read_zk_paste via stdio bridge
+      // Also verify read_zk_paste via stdio bridge (including composable &L=1-2 anchor)
       const zkRead = await stdioClient.callTool({
         name: "read_zk_paste",
-        arguments: { url: zk.url },
+        arguments: { url: `${zk.url}&L=1-2` },
       });
       assert.equal(
         zkRead.structuredContent.content,
         "True zero-knowledge WebCrypto payload",
+      );
+
+      // 2) WebCrypto (browser zk.ts format) -> Rust copypaste mcp (read_zk_paste):
+      const b64urlEncode = (bytes) =>
+        Buffer.from(bytes)
+          .toString("base64")
+          .replace(/\+/g, "-")
+          .replace(/\//g, "_")
+          .replace(/=+$/u, "");
+      const browserKeyBytes = webcrypto.getRandomValues(new Uint8Array(32));
+      const browserIvBytes = webcrypto.getRandomValues(new Uint8Array(12));
+      const browserKey = await webcrypto.subtle.importKey(
+        "raw",
+        browserKeyBytes,
+        { name: "AES-GCM", length: 256 },
+        false,
+        ["encrypt"],
+      );
+      const browserInner = JSON.stringify({
+        text: "Browser WebCrypto -> Rust MCP bridge interop",
+        format: "rust",
+        content_type: "text/plain",
+      });
+      const browserCt = await webcrypto.subtle.encrypt(
+        { name: "AES-GCM", iv: browserIvBytes, additionalData: aad, tagLength: 128 },
+        browserKey,
+        new TextEncoder().encode(browserInner),
+      );
+      const browserEnvelope = JSON.stringify({
+        v: 1,
+        alg: "AES-256-GCM",
+        mode: "fragment",
+        iv: b64urlEncode(browserIvBytes),
+        ct: b64urlEncode(new Uint8Array(browserCt)),
+      });
+      const createHeaders = { "Content-Type": "application/json" };
+      if (locked) createHeaders["X-CopyPaste-Write-Token"] = token;
+      const browserCreated = await fetch(`${baseUrl}/api/pastes`, {
+        method: "POST",
+        headers: createHeaders,
+        body: JSON.stringify({
+          content: browserEnvelope,
+          format: "plain_text",
+          zero_knowledge: true,
+        }),
+      }).then((r) => {
+        assert.equal(r.status, 200);
+        return r.json();
+      });
+      assert.equal(browserCreated.zeroKnowledge, true);
+      const browserKeyStr = b64urlEncode(browserKeyBytes);
+      const bridgeDecrypted = await stdioClient.callTool({
+        name: "read_zk_paste",
+        arguments: { url: `${baseUrl}${browserCreated.shareableUrl}#zk=v1.${browserKeyStr}&L=1` },
+      });
+      assert.equal(
+        bridgeDecrypted.structuredContent.content,
+        "Browser WebCrypto -> Rust MCP bridge interop",
       );
     } finally {
       await stdioClient.close();

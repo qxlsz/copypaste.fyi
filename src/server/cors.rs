@@ -30,6 +30,20 @@ const PASTE_CONTENT_SECURITY_POLICY: &str =
     style-src 'self' 'unsafe-inline'; script-src 'none'; \
     worker-src 'none'; manifest-src 'self'; media-src 'self'";
 
+/// Strict CSP for the bundled React SPA on private share/stream routes (`/p/*`, `/s/*`).
+/// Allows only same-origin hashed scripts and module workers; disallows inline scripts.
+const SPA_PRIVATE_CONTENT_SECURITY_POLICY: &str =
+    "default-src 'self'; base-uri 'none'; object-src 'none'; \
+    frame-src 'none'; frame-ancestors 'none'; form-action 'self'; connect-src 'self'; \
+    img-src 'self' data: blob:; font-src 'self'; \
+    style-src 'self' 'unsafe-inline'; script-src 'self'; \
+    worker-src 'self' blob:; manifest-src 'self'; media-src 'self'";
+
+/// Request-local marker set when a private route (`/p/*` or `/s/*`) serves the
+/// bundled React SPA shell instead of static server-rendered paste HTML.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ServedSpaShell(pub bool);
+
 const PERMISSIONS_POLICY: &str = "accelerometer=(), ambient-light-sensor=(), autoplay=(), \
     battery=(), camera=(), display-capture=(), geolocation=(), gyroscope=(), \
     magnetometer=(), microphone=(), midi=(), payment=(), publickey-credentials-get=(), \
@@ -172,12 +186,17 @@ impl Fairing for Cors {
         set_security_headers(response);
 
         let path = request.uri().path().as_str();
+        let served_spa_shell = request.local_cache(ServedSpaShell::default).0;
         let is_paste_response = is_paste_route(path)
             || (path == "/" && matches!(request.method(), Method::Post | Method::Put));
         if is_paste_response {
             response.set_header(Header::new(
                 "Content-Security-Policy",
-                PASTE_CONTENT_SECURITY_POLICY,
+                if served_spa_shell {
+                    SPA_PRIVATE_CONTENT_SECURITY_POLICY
+                } else {
+                    PASTE_CONTENT_SECURITY_POLICY
+                },
             ));
             response.set_header(Header::new(
                 "X-Robots-Tag",

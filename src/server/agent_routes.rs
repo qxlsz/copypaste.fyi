@@ -124,9 +124,11 @@ pub(super) async fn claim_paste_api(
     onion: OnionAccess,
     claim_codes: &State<SharedClaimCodeStore>,
     store: &State<SharedPasteStore>,
+    telemetry: &State<SharedTelemetry>,
     http: &State<WebhookClient>,
     features: &State<FeaturePolicy>,
     blocked: &State<BlockedPasteIds>,
+    metric_source: ClientMetricSource,
     body: Result<Json<ClaimPasteRequest>, rocket::serde::json::Error<'_>>,
 ) -> Result<Json<PasteViewResponse>, (Status, Json<ApiError>)> {
     let req = match body {
@@ -142,6 +144,13 @@ pub(super) async fn claim_paste_api(
     let (digest, paste_id) = match claim_codes.peek_for_claim(&req.code, &client.0) {
         Ok(found) => found,
         Err(ClaimLookupError::RateLimited) => {
+            record_metric_event(
+                store.inner(),
+                telemetry.inner(),
+                MetricEventKind::DeniedRequest,
+                metric_source.0,
+            )
+            .await;
             return Err((
                 Status::TooManyRequests,
                 Json(ApiError::new(
@@ -209,10 +218,34 @@ pub(super) async fn claim_paste_api(
     let key = resolve_paste_key(key_header.0, req.key)
         .map_err(|status| to_api_err(status, "Conflicting paste keys were supplied".to_string()))?;
 
+    if paste.metadata.is_zero_knowledge && key.is_some() {
+        record_metric_event(
+            store.inner(),
+            telemetry.inner(),
+            MetricEventKind::DeniedRequest,
+            metric_source.0,
+        )
+        .await;
+        return Err((
+            Status::BadRequest,
+            Json(ApiError::new(
+                "zk_key_forbidden",
+                "Zero-knowledge pastes decrypt locally; do not send keys to the server",
+            )),
+        ));
+    }
+
     let text = match decrypt_content(&paste.content, key.as_deref()) {
         Ok(text) => text,
         Err(DecryptError::MissingKey) => {
             claim_codes.record_code_failure(&digest, &client.0);
+            record_metric_event(
+                store.inner(),
+                telemetry.inner(),
+                MetricEventKind::DeniedRequest,
+                metric_source.0,
+            )
+            .await;
             return Err((
                 Status::Unauthorized,
                 Json(ApiError::new(
@@ -223,6 +256,13 @@ pub(super) async fn claim_paste_api(
         }
         Err(DecryptError::InvalidKey) => {
             claim_codes.record_code_failure(&digest, &client.0);
+            record_metric_event(
+                store.inner(),
+                telemetry.inner(),
+                MetricEventKind::DeniedRequest,
+                metric_source.0,
+            )
+            .await;
             return Err((
                 Status::Forbidden,
                 Json(ApiError::new(
@@ -249,8 +289,15 @@ pub(super) async fn claim_paste_api(
             .allow_webhooks
             .then(|| paste.metadata.webhook.clone())
             .flatten();
-        match store.delete_paste(&paste_id).await {
-            Ok(true) => {
+        match store.consume_paste(&paste_id).await {
+            Ok(Some(_)) => {
+                record_metric_event(
+                    store.inner(),
+                    telemetry.inner(),
+                    MetricEventKind::BurnRead,
+                    metric_source.0,
+                )
+                .await;
                 if let Some(config) = webhook_config {
                     trigger_webhook(
                         http.inner().0.clone(),
@@ -261,7 +308,14 @@ pub(super) async fn claim_paste_api(
                     );
                 }
             }
-            Ok(false) => {
+            Ok(None) => {
+                record_metric_event(
+                    store.inner(),
+                    telemetry.inner(),
+                    MetricEventKind::DeniedRequest,
+                    metric_source.0,
+                )
+                .await;
                 return Err(public_paste_absence());
             }
             Err(_) => {
@@ -274,6 +328,14 @@ pub(super) async fn claim_paste_api(
                 ));
             }
         }
+    } else {
+        record_metric_event(
+            store.inner(),
+            telemetry.inner(),
+            MetricEventKind::Read,
+            metric_source.0,
+        )
+        .await;
     }
 
     let encryption = match &paste.content {
@@ -307,6 +369,7 @@ pub(super) async fn claim_paste_api(
         encryption,
         tor_access_only: paste.metadata.tor_access_only,
         is_live: paste.is_live,
+        zero_knowledge: paste.metadata.is_zero_knowledge,
         time_lock,
         content_type: paste.metadata.content_type,
         bundle,
@@ -325,12 +388,15 @@ pub(super) async fn claim_paste_api(
     )
 )]
 #[post("/api/pastes/<id>/claim-code", data = "<body>")]
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn mint_claim_code_api(
     _rate: CreateRateLimit,
     _auth: RequireWriteAuth,
     store: &State<SharedPasteStore>,
+    telemetry: &State<SharedTelemetry>,
     blocked: &State<BlockedPasteIds>,
     claim_codes: &State<SharedClaimCodeStore>,
+    metric_source: ClientMetricSource,
     id: &str,
     body: Option<Json<MintClaimCodeRequest>>,
 ) -> Result<Json<MintClaimCodeResponse>, (Status, Json<ApiError>)> {
@@ -352,6 +418,13 @@ pub(super) async fn mint_claim_code_api(
                 Json(ApiError::new("invalid_request", msg)),
             )
         })?;
+    record_metric_event(
+        store.inner(),
+        telemetry.inner(),
+        MetricEventKind::Create,
+        metric_source.0,
+    )
+    .await;
     Ok(Json(MintClaimCodeResponse {
         id: root,
         claim_code: minted.code,
@@ -379,17 +452,51 @@ pub(super) struct ReadChannelQuery {
     )
 )]
 #[post("/api/channels", data = "<body>")]
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn create_channel_api(
     _rate: CreateRateLimit,
-    _auth: RequireChannelAuth,
+    auth: RequireChannelAuth,
     channels: &State<SharedChannelStore>,
+    store: &State<SharedPasteStore>,
+    telemetry: &State<SharedTelemetry>,
+    burst: &State<SharedBurstDefense>,
+    challenges: &State<SharedChallengeStore>,
+    client: ClientKey,
+    challenge_header: ChallengeHeader,
+    metric_source: ClientMetricSource,
     body: Option<Json<CreateChannelRequest>>,
 ) -> Result<Json<CreateChannelResponse>, (Status, Json<ApiError>)> {
+    if check_adaptive_burst(
+        burst.inner(),
+        challenges.inner(),
+        store.inner(),
+        telemetry.inner(),
+        &auth.0,
+        &client.0,
+        challenge_header.0.as_deref(),
+        metric_source.0,
+    )
+    .await
+    .is_err()
+    {
+        return Err((
+            Status::TooManyRequests,
+            Json(ApiError::new(
+                "burst_throttled",
+                "Too many rapid requests. Slow down and retry.",
+            )),
+        ));
+    }
     let req = body.map(Json::into_inner).unwrap_or_default();
-    channels
-        .create_channel(req)
-        .map(Json)
-        .map_err(map_channel_error)
+    let created = channels.create_channel(req).map_err(map_channel_error)?;
+    record_metric_event(
+        store.inner(),
+        telemetry.inner(),
+        MetricEventKind::Create,
+        metric_source.0,
+    )
+    .await;
+    Ok(Json(created))
 }
 
 #[utoipa::path(

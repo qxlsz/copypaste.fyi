@@ -373,9 +373,7 @@ describe("Zero-knowledge E2EE, secret redaction, and sender kill switch", () => 
     // Correct passphrase decrypts locally
     fireEvent.change(screen.getByLabelText("Passphrase"), { target: { value: "burn-passphrase" } });
     fireEvent.click(screen.getByRole("button", { name: "Decrypt locally" }));
-    expect(await screen.findByTestId("reader-content")).toHaveTextContent(
-      "burn-after-reading zk secret",
-    );
+    expect(await screen.findByText("burn-after-reading zk secret")).toBeInTheDocument();
     expect(screen.getByText(/Zero-knowledge decrypted locally/i)).toBeInTheDocument();
     expect(screen.getByText("Rust")).toBeInTheDocument();
     expect(requests.length).toBe(reqCountBeforeUnlock);
@@ -387,5 +385,150 @@ describe("Zero-knowledge E2EE, secret redaction, and sender kill switch", () => 
       expect(serialized).not.toContain("burn-passphrase");
       expect(req.headers["x-paste-key"]).toBeUndefined();
     }
+  });
+
+  it("scrubs #zk while preserving #L2-L3 line highlight and never leaks key in copied line link", async () => {
+    const multiline = "line one\nline two secret\nline three secret\nline four";
+    const encrypted = await encryptZeroKnowledge(multiline, "rust");
+    const writtenClipboard: string[] = [];
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText: vi.fn(async (text: string) => {
+          writtenClipboard.push(text);
+        }),
+      },
+    });
+
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/pastes/zk-lines-1/preview") {
+        return Response.json({
+          id: "zk-lines-1",
+          format: "plain_text",
+          content: encrypted.envelope,
+          createdAt: Math.floor(Date.now() / 1000),
+          expiresAt: null,
+          burnAfterReading: false,
+          zeroKnowledge: true,
+          encryption: { algorithm: "none", requiresKey: false },
+          torAccessOnly: false,
+        });
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <MemoryRouter initialEntries={[`/p/zk-lines-1#zk=v1.${encrypted.key}&L=2-3`]}>
+          <LocationProbe />
+          <Routes>
+            <Route path="/p/:id" element={<PasteViewPage />} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    // #zk is scrubbed immediately while #L2-L3 is preserved!
+    await waitFor(() =>
+      expect(screen.getByTestId("location")).toHaveTextContent("/p/zk-lines-1#L2-L3"),
+    );
+    expect(screen.getByTestId("location").textContent).not.toContain(encrypted.key);
+
+    // Decrypted locally and rendered with line highlighting
+    expect(await screen.findByText("line two secret")).toBeInTheDocument();
+    expect(screen.getByText(/Zero-knowledge decrypted locally/i)).toBeInTheDocument();
+
+    const copyRangeBtn = screen.getByRole("button", { name: /Copy link to L2-L3/i });
+    fireEvent.click(copyRangeBtn);
+    await waitFor(() => expect(writtenClipboard.length).toBeGreaterThan(0));
+    expect(writtenClipboard[0]).toContain("/p/zk-lines-1#L2-L3");
+    expect(writtenClipboard[0]).not.toContain(encrypted.key);
+    expect(writtenClipboard[0]).not.toContain("zk=");
+  });
+
+  it("renders DiffViewer and MultiFileViewer cleanly for decrypted zero-knowledge pastes", async () => {
+    const unifiedDiff = [
+      "diff --git a/src/lib.rs b/src/lib.rs",
+      "--- a/src/lib.rs",
+      "+++ b/src/lib.rs",
+      "@@ -1,2 +1,2 @@",
+      "-let old = 1;",
+      "+let next = 2;",
+    ].join("\n");
+    const encryptedDiff = await encryptZeroKnowledge(unifiedDiff, "plain_text");
+
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+      if (String(input) === "/api/pastes/zk-diff-1/preview") {
+        return Response.json({
+          id: "zk-diff-1",
+          format: "plain_text",
+          content: encryptedDiff.envelope,
+          createdAt: Math.floor(Date.now() / 1000),
+          expiresAt: null,
+          burnAfterReading: false,
+          zeroKnowledge: true,
+          encryption: { algorithm: "none", requiresKey: false },
+          torAccessOnly: false,
+        });
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    const { unmount } = render(
+      <QueryClientProvider client={new QueryClient()}>
+        <MemoryRouter initialEntries={[`/p/zk-diff-1#zk=v1.${encryptedDiff.key}`]}>
+          <Routes>
+            <Route path="/p/:id" element={<PasteViewPage />} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText("Unified diff")).toBeInTheDocument();
+    expect(screen.getByText(/Zero-knowledge decrypted locally/i)).toBeInTheDocument();
+    expect(screen.getByText(/let next = 2;/)).toBeInTheDocument();
+    unmount();
+
+    const bundleJson = JSON.stringify({
+      files: [
+        { path: "src/app.ts", language: "typescript", content: "export const ok = true;\n" },
+        { path: "README.md", language: "markdown", content: "# Secret Bundle\n" },
+      ],
+    });
+    const encryptedBundle = await encryptZeroKnowledge(bundleJson, "json", {
+      contentType: "application/vnd.copypaste.bundle+json",
+    });
+
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+      if (String(input) === "/api/pastes/zk-bundle-1/preview") {
+        return Response.json({
+          id: "zk-bundle-1",
+          format: "plain_text",
+          content: encryptedBundle.envelope,
+          createdAt: Math.floor(Date.now() / 1000),
+          expiresAt: null,
+          burnAfterReading: false,
+          zeroKnowledge: true,
+          encryption: { algorithm: "none", requiresKey: false },
+          torAccessOnly: false,
+        });
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <MemoryRouter initialEntries={[`/p/zk-bundle-1#zk=v1.${encryptedBundle.key}`]}>
+          <Routes>
+            <Route path="/p/:id" element={<PasteViewPage />} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText("2 files")).toBeInTheDocument();
+    expect(screen.getByText("src/app.ts")).toBeInTheDocument();
+    expect(screen.getByText("README.md")).toBeInTheDocument();
   });
 });
