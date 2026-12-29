@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
+use copypaste::PasteFormat;
 use serde::Serialize;
 
 const HOST_ENV: &str = "COPYPASTE_HOST";
@@ -80,14 +81,14 @@ struct SendArgs {
     auth_token_file: Option<PathBuf>,
 
     /// Output rendering format.
-    #[arg(long, value_enum, default_value_t = CliFormat::PlainText)]
-    format: CliFormat,
+    #[arg(long, value_enum, default_value_t = PasteFormat::PlainText)]
+    format: PasteFormat,
 
     /// TTL for the paste, e.g. 5m, 2h, 7d, 1w. Overrides --retention.
     #[arg(long, conflicts_with = "retention")]
     ttl: Option<String>,
 
-    /// Retention window in minutes (0 = no expiry). Use --ttl for human-friendly units.
+    /// Retention window in minutes (0 = host default). Use --ttl for human-friendly units.
     #[arg(long, default_value_t = 0)]
     retention: u64,
 
@@ -115,27 +116,6 @@ struct SendArgs {
 }
 
 #[derive(ValueEnum, Clone, Debug, PartialEq, Eq, Default)]
-enum CliFormat {
-    #[value(name = "plain_text")]
-    #[default]
-    PlainText,
-    #[value(name = "markdown")]
-    Markdown,
-    #[value(name = "code")]
-    Code,
-    #[value(name = "json")]
-    Json,
-    #[value(name = "go")]
-    Go,
-    #[value(name = "cpp")]
-    Cpp,
-    #[value(name = "kotlin")]
-    Kotlin,
-    #[value(name = "java")]
-    Java,
-}
-
-#[derive(ValueEnum, Clone, Debug, PartialEq, Eq, Default)]
 enum CliEncryption {
     #[value(name = "none")]
     #[default]
@@ -158,7 +138,7 @@ struct EncryptionPayload<'a> {
 #[serde(rename_all = "snake_case")]
 struct PastePayload<'a> {
     content: &'a str,
-    format: &'a str,
+    format: PasteFormat,
     #[serde(skip_serializing_if = "Option::is_none")]
     retention_minutes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -437,7 +417,7 @@ fn execute_clip(host: &str) -> io::Result<String> {
         clipboard: true,
         host: host.to_string(),
         auth_token_file: None,
-        format: CliFormat::PlainText,
+        format: PasteFormat::PlainText,
         ttl: None,
         retention: 0,
         encryption_mode: CliEncryption::None,
@@ -639,16 +619,7 @@ fn execute_send_receipt(args: SendArgs) -> io::Result<SendReceipt> {
 
     let payload = PastePayload {
         content: &content,
-        format: match format {
-            CliFormat::PlainText => "plain_text",
-            CliFormat::Markdown => "markdown",
-            CliFormat::Code => "code",
-            CliFormat::Json => "json",
-            CliFormat::Go => "go",
-            CliFormat::Cpp => "cpp",
-            CliFormat::Kotlin => "kotlin",
-            CliFormat::Java => "java",
-        },
+        format,
         retention_minutes,
         encryption,
         burn_after_reading: if burn_after_reading { Some(true) } else { None },
@@ -718,6 +689,9 @@ fn execute_send_receipt(args: SendArgs) -> io::Result<SendReceipt> {
         return Err(io::Error::other(
             "Server returned a paste URL on an unexpected origin.",
         ));
+    }
+    if returned.query().is_some() || returned.fragment().is_some() {
+        return Err(io::Error::other("Unexpected paste URL query or fragment."));
     }
     let full_url = returned.to_string();
 
@@ -956,6 +930,33 @@ mod tests {
             Ok(_) => panic!("expected help"),
         };
         assert!(text.contains("COPYPASTE_HOST"));
+    }
+
+    #[test]
+    fn send_formats_match_discovery() {
+        let manifest: serde_json::Value =
+            serde_json::from_str(include_str!("../../static/copypaste.json")).unwrap();
+        for name in manifest["formats"].as_array().unwrap() {
+            let format = PasteFormat::from_str(name.as_str().unwrap(), false).unwrap();
+            assert_eq!(&json!(format), name);
+        }
+    }
+
+    #[test]
+    fn send_rejects_queries_and_fragments_in_receipts() {
+        for path in ["/p/sample?tracking=example", "/p/sample#fragment"] {
+            let server = MockServer::start();
+            let response = server.mock(|when, then| {
+                when.method(POST).path("/");
+                then.status(200).body(path);
+            });
+            let base = server.base_url();
+            let args = SendArgs::parse_from(["send", "sample", "--host", &base, "--agent"]);
+            let error = execute_send_receipt(args).unwrap_err();
+            response.assert();
+            assert!(error.to_string().contains("query or fragment"));
+            assert!(!error.to_string().contains(path));
+        }
     }
 
     #[test]

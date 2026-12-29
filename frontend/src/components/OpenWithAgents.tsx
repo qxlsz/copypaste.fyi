@@ -36,7 +36,7 @@ const AGENT_MARK = {
 } as const;
 
 const logoButton =
-  "inline-flex min-h-11 min-w-11 flex-col items-center justify-center gap-0.5 rounded-md px-1.5 py-1 text-text transition hover:bg-border focus-visible:outline-none";
+  "inline-flex min-h-11 min-w-11 flex-col items-center justify-center gap-0.5 rounded-md px-1.5 py-1 text-text transition hover:bg-border";
 
 declare global {
   interface Window {
@@ -164,7 +164,7 @@ export const OpenWithAgents = ({ url }: { url: string }) => {
             }}
           >
             <Mark />
-            <span className="text-[10px] leading-none text-muted-foreground">{agent.label}</span>
+            <span className="text-xs leading-tight text-muted-foreground">{agent.label}</span>
           </a>
         );
       })}
@@ -177,7 +177,7 @@ export const OpenWithAgents = ({ url }: { url: string }) => {
         title="Share with WhatsApp"
       >
         <WhatsAppMark />
-        <span className="text-[10px] leading-none text-muted-foreground">WhatsApp</span>
+        <span className="text-xs leading-tight text-muted-foreground">WhatsApp</span>
       </a>
       <a
         href={gmailShareHref(url)}
@@ -188,7 +188,7 @@ export const OpenWithAgents = ({ url }: { url: string }) => {
         title="Share with Gmail"
       >
         <GoogleMark />
-        <span className="text-[10px] leading-none text-muted-foreground">Gmail</span>
+        <span className="text-xs leading-tight text-muted-foreground">Gmail</span>
       </a>
       <button
         type="button"
@@ -198,7 +198,7 @@ export const OpenWithAgents = ({ url }: { url: string }) => {
         title="Sign in with Google, then share"
       >
         <GoogleMark />
-        <span className="text-[10px] leading-none text-muted-foreground">Google</span>
+        <span className="text-xs leading-tight text-muted-foreground">Google</span>
       </button>
       <button
         type="button"
@@ -209,9 +209,9 @@ export const OpenWithAgents = ({ url }: { url: string }) => {
       >
         <span className="relative inline-flex">
           <GrokMark />
-          <span className="absolute -right-1.5 -top-1 text-[10px] leading-none">+</span>
+          <span className="absolute -right-1.5 -top-1 text-xs leading-tight">+</span>
         </span>
-        <span className="text-[10px] leading-none text-muted-foreground">Add</span>
+        <span className="text-xs leading-tight text-muted-foreground">Add</span>
       </button>
     </div>
   );

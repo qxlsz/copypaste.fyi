@@ -17,6 +17,8 @@ use crate::server::redis::RedisPersistenceAdapter;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default, Hash, ToSchema)]
 #[serde(rename_all = "snake_case")]
+#[derive(clap::ValueEnum)]
+#[value(rename_all = "snake_case")]
 pub enum PasteFormat {
     #[default]
     PlainText,

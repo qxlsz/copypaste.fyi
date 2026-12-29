@@ -29,7 +29,7 @@ export const StatsPage = () => {
 
   if (unauthorized) {
     return (
-      <section className="max-w-md space-y-4">
+      <section className="mx-auto max-w-md space-y-4">
         <h1 className="text-2xl font-medium tracking-tight text-text">Admin only</h1>
         <p className="text-sm leading-relaxed text-muted-foreground">
           Counts live in this server process. They are not sent to a third party. Paste the operator
@@ -45,7 +45,7 @@ export const StatsPage = () => {
           }}
         >
           <input
-            type="password"
+            type="password" aria-label="Admin token"
             value={tokenInput}
             onChange={(event) => setTokenInput(event.target.value)}
             className="h-12 w-full rounded-md border border-border bg-surface px-3 text-sm"
@@ -78,7 +78,7 @@ export const StatsPage = () => {
   if (isError) {
     const message = error instanceof Error ? error.message : "Unknown error";
     return (
-      <section className="max-w-md space-y-2">
+      <section className="mx-auto max-w-md space-y-2">
         <h1 className="text-2xl font-medium tracking-tight text-text">Could not load stats</h1>
         <p className="text-sm leading-relaxed text-muted-foreground">{message}</p>
       </section>

@@ -81,7 +81,7 @@ export function App() {
 
 const ThemedToaster = () => {
   const { theme } = useTheme();
-  return <Toaster richColors closeButton position="bottom-right" theme={theme} />;
+  return <Toaster richColors closeButton position="top-center" theme={theme} />;
 };
 
 export default function AppWithProviders() {

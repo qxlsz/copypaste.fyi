@@ -2,7 +2,7 @@ import { useState, type FormEvent } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { useAuth } from "../stores/auth";
 import { toast } from "sonner";
-import { BrandMark } from "../components/BrandMark";
+import { Wordmark } from "../components/BrandMark";
 
 export const LoginPage = () => {
   const navigate = useNavigate();
@@ -52,7 +52,7 @@ export const LoginPage = () => {
             className="inline-flex items-center justify-center text-text focus-visible:outline-none"
             aria-label="copypaste.fyi home"
           >
-            <BrandMark className="size-9" />
+            <Wordmark />
           </Link>
           <h1 className="pt-2 text-xl font-semibold tracking-tight text-text">Sign in</h1>
           <p className="text-sm text-muted-foreground">

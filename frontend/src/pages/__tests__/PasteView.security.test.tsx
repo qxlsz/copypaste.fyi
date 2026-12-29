@@ -50,7 +50,7 @@ beforeEach(() => {
 });
 
 describe("PasteView sensitive query lifecycle", () => {
-  it("immediately migrates a legacy query key into the fragment", async () => {
+  it("consumes a legacy key once and removes it from the URL", async () => {
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     });
@@ -72,7 +72,7 @@ describe("PasteView sensitive query lifecycle", () => {
 
     await waitFor(() =>
       expect(screen.getByTestId("location")).toHaveTextContent(
-        "/p/paste-id?view=compact#panel=details&key=legacy+secret",
+        "/p/paste-id?view=compact#panel=details",
       ),
     );
     expect(await screen.findByText("decrypted content")).toBeInTheDocument();
@@ -81,6 +81,31 @@ describe("PasteView sensitive query lifecycle", () => {
       "paste-id",
       "legacy secret",
     );
+  });
+
+  it("requires a user gesture for a provider handoff and strips the legacy fragment", async () => {
+    const open = vi.spyOn(window, "open").mockImplementation(() => null);
+    const queryClient = new QueryClient();
+    try {
+      render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/p/paste-id?open=claude#key=synthetic"]}>
+            <LocationProbe />
+            <Routes>
+              <Route path="/p/:id" element={<PasteViewPage />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+      const provider = await screen.findByRole("link", { name: "Claude" });
+      expect(open).not.toHaveBeenCalled();
+      expect(provider.getAttribute("href")).not.toContain("synthetic");
+      expect(screen.getByTestId("location").textContent).toBe("/p/paste-id?open=claude");
+      expect(mockedFetchPaste).toHaveBeenCalledTimes(1);
+      expect(mockedFetchPaste).toHaveBeenCalledWith("paste-id", "synthetic");
+    } finally {
+      open.mockRestore();
+    }
   });
 
   it("keeps the raw key out of the query key and clears cached content", async () => {

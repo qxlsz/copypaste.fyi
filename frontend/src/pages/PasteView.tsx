@@ -1,22 +1,16 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Copy, Download, ExternalLink, GitFork, Share2 } from "lucide-react";
+import { Bot, CodeXml, Copy, Download, ExternalLink, GitFork, Share2 } from "lucide-react";
 import { toast } from "sonner";
 
 import { ApiError, fetchPaste, rawPasteUrl } from "../api/client";
 import type { PasteViewResponse } from "../server/types";
 import { MonacoEditor } from "../components/editor/MonacoEditor";
 import { LostPaste } from "../components/LostPaste";
-import { OpenWithAgents } from "../components/OpenWithAgents";
+import { AgentHandoff } from "../components/AgentHandoff";
 import { formatCountdown } from "../lib/countdown";
-import {
-  OPEN_AGENTS,
-  launchAgent,
-  openPrompt,
-  parseOpenAgentId,
-  publicPasteUrl,
-} from "../lib/openAgents";
+import { parseOpenAgentId, publicPasteUrl } from "../lib/openAgents";
 import { sharePayload } from "../lib/whisper";
 
 const formatLabel = (format: string) => {
@@ -107,8 +101,7 @@ const parseHashKey = (hash: string): string | undefined => {
   return key ?? undefined;
 };
 
-const iconActionClasses =
-  "inline-flex size-11 items-center justify-center rounded-lg text-muted-foreground transition hover:bg-muted hover:text-text focus-visible:outline-none sm:size-10";
+const iconActionClasses = "tool";
 
 const useHasExpired = (expiresAt: number | null | undefined): boolean => {
   const [now, setNow] = useState(() => Date.now());
@@ -180,87 +173,57 @@ const EmptyState = ({ title, body }: { title: string; body: string }) => (
 );
 
 export const PasteViewPage = () => {
+  const location = useLocation();
+  return <Reader key={location.pathname} />;
+};
+
+function Reader() {
   const { id } = useParams<{ id: string }>();
   const location = useLocation();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const [searchParams] = useSearchParams();
   const legacyQueryKey = searchParams.get("key") ?? undefined;
-  // Prefer the fragment; accept legacy `?key=` links only as input. API
-  // requests always carry the key in X-Paste-Key, never in their URL.
-  const key = parseHashKey(location.hash) ?? legacyQueryKey;
+  const suppliedKey = parseHashKey(location.hash) ?? legacyQueryKey;
+  const [attempt, setAttempt] = useState({ key: suppliedKey, number: 0 });
+  const key = attempt.key;
+  const openAgent = parseOpenAgentId(searchParams.get("open"));
+  const [showAgent, setShowAgent] = useState(Boolean(openAgent));
 
+  // Consume legacy inputs without generating another URL containing the secret.
   useEffect(() => {
-    if (!legacyQueryKey) return;
-
-    const sanitizedSearch = new URLSearchParams(location.search);
-    sanitizedSearch.delete("key");
-    const fragment = new URLSearchParams(location.hash.replace(/^#/, ""));
-    if (!fragment.has("key")) {
-      fragment.set("key", legacyQueryKey);
-    }
-    const nextSearch = sanitizedSearch.toString();
+    if (suppliedKey === undefined) return;
+    const query = new URLSearchParams(location.search);
+    query.delete("key");
+    const fragment = new URLSearchParams(location.hash.slice(1));
+    fragment.delete("key");
     navigate(
       {
         pathname: location.pathname,
-        search: nextSearch ? `?${nextSearch}` : "",
+        search: query.toString(),
         hash: fragment.toString(),
       },
       { replace: true },
     );
-  }, [legacyQueryKey, location.hash, location.pathname, location.search, navigate]);
-
-  const openAgent = parseOpenAgentId(searchParams.get("open"));
-  useEffect(() => {
-    if (!openAgent || !id) return;
-    const agent = OPEN_AGENTS.find((item) => item.id === openAgent);
-    if (!agent) return;
-    const params = new URLSearchParams(location.search);
-    params.delete("open");
-    params.delete("key");
-    const nextSearch = params.toString();
-    navigate(
-      {
-        pathname: location.pathname,
-        search: nextSearch ? `?${nextSearch}` : "",
-        hash: location.hash,
-      },
-      { replace: true },
-    );
-    launchAgent(agent, openPrompt(`${window.location.origin}/p/${id}`));
-  }, [openAgent, id, location.hash, location.pathname, location.search, navigate]);
+  }, [location.pathname, location.search, location.hash, navigate, suppliedKey]);
 
   const handleKeySubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    const trimmed = String(new FormData(event.currentTarget).get("pasteKey") ?? "").trim();
-    if (trimmed) {
-      const sanitizedSearch = new URLSearchParams(location.search);
-      sanitizedSearch.delete("key");
-      const nextSearch = sanitizedSearch.toString();
-      // Write the key into the fragment so subsequent navigation keeps it out
-      // of HTTP request targets and Referer headers.
-      navigate(
-        {
-          pathname: location.pathname,
-          search: nextSearch ? `?${nextSearch}` : "",
-          hash: `key=${encodeURIComponent(trimmed)}`,
-        },
-        { replace: true },
-      );
-    }
+    const submitted = String(new FormData(event.currentTarget).get("pasteKey") ?? "");
+    if (submitted.trim()) setAttempt({ key: submitted, number: attempt.number + 1 });
   };
 
   const sensitiveQueryPrefix = useMemo(() => ["paste", id] as const, [id]);
   const queryKey = useMemo(
-    () => [...sensitiveQueryPrefix, key ? `key-attempt:${location.key}` : "without-key"],
-    [key, location.key, sensitiveQueryPrefix],
+    () => [
+      ...sensitiveQueryPrefix,
+      key ? `key-attempt:${location.key}:${attempt.number}` : "without-key",
+    ],
+    [key, location.key, attempt.number, sensitiveQueryPrefix],
   );
 
   const { data, isLoading, isError, error } = useQuery({
-    // Sanitize legacy query-string keys before making any application fetch or
-    // enabling share controls. This also avoids a second read of burn links
-    // when React Router replaces the location.
-    enabled: Boolean(id) && !legacyQueryKey,
+    enabled: Boolean(id) && suppliedKey === undefined,
     retry: false,
     staleTime: Infinity,
     gcTime: 0,
@@ -345,7 +308,7 @@ export const PasteViewPage = () => {
     return <LostPaste />;
   }
 
-  if (isLoading) {
+  if (isLoading || suppliedKey !== undefined) {
     return <PasteViewSkeleton />;
   }
 
@@ -378,8 +341,7 @@ export const PasteViewPage = () => {
             <div className="space-y-2">
               <h1 className="text-2xl font-medium tracking-tight text-text">Encrypted paste</h1>
               <p className="text-sm leading-relaxed text-muted-foreground">
-                Ciphertext is stored without the key. Enter the shared secret, or open the full
-                share URL.
+                Ask the sender for the separate key. The server uses it to decrypt this paste.
               </p>
             </div>
             <div className="space-y-1.5">
@@ -443,51 +405,59 @@ export const PasteViewPage = () => {
   }
 
   return (
-    <article className="flex min-h-0 flex-1 flex-col">
-      <div className="min-h-0 flex-1">
-        <MonacoEditor
-          value={data.content}
-          format={data.format}
-          readOnly
-          height="100%"
-          className="min-h-0 h-full w-full"
-        />
+    <article className="workspace">
+      <div className="workspace-heading">
+        <h1>Shared paste</h1>
+        <button
+          className="primary"
+          type="button"
+          aria-label="Copy content"
+          onClick={handleCopyContent}
+        >
+          <Copy />
+          Copy
+        </button>
       </div>
+      <div className="sheet">
+        <div className="editor-area min-h-0 flex-1">
+          <MonacoEditor
+            value={data.content}
+            format={data.format}
+            readOnly
+            height="100%"
+            className="min-h-0 h-full w-full"
+          />
+        </div>
 
-      <footer className="shrink-0 border-t border-border bg-surface pb-[max(0.75rem,env(safe-area-inset-bottom))]">
-        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 px-3 py-2 text-xs text-muted-foreground">
-          <span className="text-text">{formatLabel(data.format)}</span>
-          {data.expiresAt ? (
-            <>
-              <span aria-hidden="true">·</span>
-              <ExpiryCountdown expiresAt={data.expiresAt} />
-            </>
-          ) : (
-            <>
-              <span aria-hidden="true">·</span>
-              <span>no expiry</span>
-            </>
-          )}
-          {data.burnAfterReading ? <span className="text-danger">burn</span> : null}
-          {data.encryption.requiresKey ? (
-            <span>{formatEncryption(data.encryption.requiresKey, data.encryption.algorithm)}</span>
-          ) : null}
-          {data.timeLock ? (
-            <>
-              <span aria-hidden="true">·</span>
-              <span>{formatTimeLock(data.timeLock)}</span>
-            </>
-          ) : null}
-          <div className="ml-auto hidden items-center sm:flex">
-            <button
-              type="button"
-              onClick={handleCopyContent}
-              className={iconActionClasses}
-              aria-label="Copy content"
-              title="Copy content"
-            >
-              <Copy className="h-4 w-4" aria-hidden="true" />
-            </button>
+        <footer className="reader-tools">
+          <div className="toolbar flex-wrap text-muted-foreground">
+            <CodeXml className="text-accent" size={20} />
+            <span className="text-text">{formatLabel(data.format)}</span>
+            {data.expiresAt ? (
+              <>
+                <span aria-hidden="true">·</span>
+                <ExpiryCountdown expiresAt={data.expiresAt} />
+              </>
+            ) : (
+              <>
+                <span aria-hidden="true">·</span>
+                <span>no expiry</span>
+              </>
+            )}
+            {data.burnAfterReading ? <span className="text-danger">burn</span> : null}
+            {data.encryption.requiresKey ? (
+              <span>
+                {formatEncryption(data.encryption.requiresKey, data.encryption.algorithm)}
+              </span>
+            ) : null}
+            {data.timeLock ? (
+              <>
+                <span aria-hidden="true">·</span>
+                <span>{formatTimeLock(data.timeLock)}</span>
+              </>
+            ) : null}
+          </div>
+          <div className="reader-actions">
             {!data.encryption.requiresKey && !data.burnAfterReading ? (
               <a
                 href={rawPasteUrl(data.id)}
@@ -497,7 +467,7 @@ export const PasteViewPage = () => {
                 aria-label="Open raw plaintext"
                 title="Raw"
               >
-                <ExternalLink className="h-4 w-4" aria-hidden="true" />
+                <ExternalLink className="h-4 w-4" aria-hidden="true" /> Raw
               </a>
             ) : null}
             <button
@@ -507,7 +477,8 @@ export const PasteViewPage = () => {
               aria-label="Download content"
               title="Download"
             >
-              <Download className="h-4 w-4" aria-hidden="true" />
+              <Download className="h-4 w-4" aria-hidden="true" />{" "}
+              <span className="max-sm:sr-only">Download</span>
             </button>
             <button
               type="button"
@@ -516,7 +487,7 @@ export const PasteViewPage = () => {
               aria-label="Share link"
               title="Share"
             >
-              <Share2 className="h-4 w-4" aria-hidden="true" />
+              <Share2 className="h-4 w-4" aria-hidden="true" /> Share
             </button>
             <button
               type="button"
@@ -525,42 +496,35 @@ export const PasteViewPage = () => {
               aria-label="New paste from this content"
               title="Fork into a new paste"
             >
-              <GitFork className="h-4 w-4" aria-hidden="true" />
+              <GitFork className="h-4 w-4" aria-hidden="true" /> Fork
             </button>
+            {!data.burnAfterReading && (
+              <button
+                className="tool ml-auto"
+                type="button"
+                aria-expanded={showAgent}
+                onClick={() => setShowAgent(!showAgent)}
+              >
+                <Bot />
+                AI agent
+              </button>
+            )}
           </div>
-        </div>
-        <div className="flex items-center gap-2 px-3 pb-2 sm:hidden">
-          <button
-            type="button"
-            onClick={handleCopyContent}
-            className="inline-flex h-12 flex-1 items-center justify-center gap-2 rounded-lg bg-accent text-sm font-medium text-accent-foreground"
-          >
-            <Copy className="h-4 w-4" aria-hidden="true" />
-            Copy
-          </button>
-          <button
-            type="button"
-            onClick={handleShare}
-            className="inline-flex h-12 flex-1 items-center justify-center gap-2 rounded-lg bg-muted text-sm font-medium text-text"
-            aria-label="Share link"
-          >
-            <Share2 className="h-4 w-4" aria-hidden="true" />
-            Share
-          </button>
-          <button
-            type="button"
-            onClick={handleFork}
-            className="inline-flex size-12 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground"
-            aria-label="New paste from this content"
-            title="Fork"
-          >
-            <GitFork className="h-4 w-4" aria-hidden="true" />
-          </button>
-        </div>
-        <div className="px-3 pb-2">
-          <OpenWithAgents url={`${window.location.origin}/p/${data.id}`} />
-        </div>
-      </footer>
+          {data.encryption.requiresKey && (
+            <p className="px-4 pb-2 text-xs text-muted-foreground">
+              Shared links require the separate key.
+            </p>
+          )}
+          {!data.burnAfterReading && showAgent && (
+            <AgentHandoff
+              suggested={openAgent}
+              url={`${window.location.origin}/p/${data.id}`}
+              secret={data.encryption.requiresKey ? key : undefined}
+              algorithm={data.encryption.algorithm}
+            />
+          )}
+        </footer>
+      </div>
     </article>
   );
-};
+}

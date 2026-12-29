@@ -57,13 +57,18 @@ export const sniffFormat = (filename: string): PasteFormat | null => {
   const dot = base.lastIndexOf(".");
   if (dot <= 0) return null;
   const ext = base.slice(dot + 1).toLowerCase();
-  return EXT_FORMAT[ext] ?? "code";
+  return Object.hasOwn(EXT_FORMAT, ext) ? EXT_FORMAT[ext] : "code";
 };
+
+export const textFileAccept = ["text/*", ...Object.keys(EXT_FORMAT).map((ext) => "." + ext)].join(
+  ",",
+);
 
 export const isTextFile = (file: File): boolean => {
   if (file.type.startsWith("text/")) return true;
   if (file.type === "application/json") return true;
   if (file.type === "application/javascript") return true;
   if (!file.type) return true;
-  return false;
+  const extension = file.name.split(".").pop()?.toLowerCase();
+  return !!extension && file.name.includes(".") && Object.hasOwn(EXT_FORMAT, extension);
 };

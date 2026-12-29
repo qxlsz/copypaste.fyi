@@ -35,8 +35,8 @@ test("the header opens the command menu and links to self-host instructions", as
 test("the composer exposes retention and inline encryption controls", async ({
   page,
 }) => {
-  await expect(page.getByLabel("Keep", { exact: true })).toBeVisible();
-  await page.getByRole("button", { name: /Turn encryption on/ }).click();
+  await expect(page.getByLabel("Expires in", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Encrypt" }).click();
   await expect(
     page.getByLabel("Encryption key", { exact: true }),
   ).toBeVisible();

@@ -4,14 +4,12 @@ import { render } from "@testing-library/react";
 import { BrandMark } from "../BrandMark";
 
 describe("BrandMark", () => {
-  it("uses currentColor so the same mark works in light and dark", () => {
+  it("uses theme colors for both sheets", () => {
     const { container } = render(<BrandMark />);
     const svg = container.querySelector("svg");
     expect(svg).not.toBeNull();
-    expect(svg?.getAttribute("viewBox")).toBe("0 0 32 32");
-    const rects = container.querySelectorAll("rect");
-    expect(rects).toHaveLength(2);
-    expect(rects[0]?.getAttribute("stroke")).toBe("currentColor");
-    expect(rects[1]?.getAttribute("fill")).toBe("currentColor");
+    expect(svg?.getAttribute("viewBox")).toBe("0 0 36 36");
+    expect(svg?.querySelector("rect")?.getAttribute("stroke")).toBe("currentColor");
+    expect(svg?.querySelector("path")?.getAttribute("fill")).toBe("var(--color-accent)");
   });
 });

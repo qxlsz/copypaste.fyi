@@ -14,13 +14,13 @@ export const ThemeToggle = () => {
       className={clsx(
         "inline-flex size-11 appearance-none items-center justify-center rounded-lg bg-transparent",
         "text-muted-foreground transition hover:bg-muted hover:text-text",
-        "focus-visible:outline-none sm:size-10",
+        "sm:size-10",
       )}
       aria-label={label}
       title={label}
     >
       {toLight ? (
-        <svg viewBox="0 0 24 24" className="size-4" aria-hidden="true">
+        <svg viewBox="0 0 24 24" className="size-5" aria-hidden="true">
           <circle cx="12" cy="12" r="4" fill="currentColor" />
           <path
             stroke="currentColor"
@@ -30,7 +30,7 @@ export const ThemeToggle = () => {
           />
         </svg>
       ) : (
-        <svg viewBox="0 0 24 24" className="size-4" aria-hidden="true">
+        <svg viewBox="0 0 24 24" className="size-5" aria-hidden="true">
           <path
             fill="currentColor"
             d="M16.4 13.2A6.4 6.4 0 0 1 10.8 7.6 6.2 6.2 0 1 0 16.4 13.2Z"

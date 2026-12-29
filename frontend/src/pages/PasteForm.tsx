@@ -5,6 +5,12 @@ import { useMutation } from "@tanstack/react-query";
 import { toast } from "sonner";
 import {
   Bot,
+  Clipboard,
+  FileUp,
+  Clock3,
+  CodeXml,
+  KeyRound,
+  ArrowUpRight,
   Check,
   ChevronDown,
   Copy,
@@ -20,7 +26,7 @@ import {
 import { ApiError, createPaste, createPasteAlias } from "../api/client";
 import type { CreatePastePayload, EncryptionAlgorithm, PasteFormat } from "../api/types";
 import { MonacoEditor } from "../components/editor/MonacoEditor";
-import { OpenWithAgents } from "../components/OpenWithAgents";
+import { AgentHandoff } from "../components/AgentHandoff";
 import { useHotkeys } from "../hooks/useHotkeys";
 import {
   buildPasteShareUrl,
@@ -34,10 +40,17 @@ import {
   shareImageColorsFromDocument,
 } from "../lib/shareImage";
 import { whisperNote, sharePayload } from "../lib/whisper";
-import { agentReceipt } from "../lib/agent";
+
 import { sniffFormatFromText } from "../lib/sniffFormat";
 import { incomingShareText } from "../lib/shareIncoming";
-import { MAX_PASTE_BYTES, composerStats, isTextFile, sniffFormat, utf8Bytes } from "../lib/composer";
+import {
+  MAX_PASTE_BYTES,
+  composerStats,
+  textFileAccept,
+  isTextFile,
+  sniffFormat,
+  utf8Bytes,
+} from "../lib/composer";
 import { useAuth } from "../stores/auth";
 
 const formatOptions: Array<{ label: string; value: PasteFormat }> = [
@@ -134,11 +147,12 @@ export const PasteFormPage = () => {
     return sessionStorage.getItem("copypaste.write-token") ?? "";
   });
   const [burnAfterReading, setBurnAfterReading] = useState(false);
-  const [shareUrl, setShareUrl] = useState<string | null>(null);
+  const [shareLink, setShareLink] = useState<string | null>(null);
   const [shortShareUrl, setShortShareUrl] = useState<string | null>(null);
   const [createdPasteId, setCreatedPasteId] = useState<string | null>(null);
   const [isMintingShort, setIsMintingShort] = useState(false);
   const [isCopying, setIsCopying] = useState(false);
+  const [copyStatus, setCopyStatus] = useState("");
   const [isSavingImage, setIsSavingImage] = useState(false);
   const [showQr, setShowQr] = useState(false);
   const [qrDataUrl, setQrDataUrl] = useState<string | null>(null);
@@ -150,6 +164,11 @@ export const PasteFormPage = () => {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const contentRef = useRef(content);
   const idleRef = useRef(0);
+  const [agentMode, setAgentMode] = useState(false);
+  const [issue, setIssue] = useState("");
+  const [notice, setNotice] = useState("");
+  const [reading, setReading] = useState(false);
+  const resultHeading = useRef<HTMLHeadingElement>(null);
   const [isDragging, setIsDragging] = useState(false);
 
   useEffect(() => () => window.clearTimeout(idleRef.current), []);
@@ -157,6 +176,8 @@ export const PasteFormPage = () => {
   // Only typing may defer rendering. Replacements must cancel any earlier edit.
   const updateContent = (next: string, defer = false) => {
     window.clearTimeout(idleRef.current);
+    setIssue("");
+    setNotice("");
     contentRef.current = next;
     if (defer) {
       idleRef.current = window.setTimeout(() => setContent(next), 200);
@@ -176,47 +197,38 @@ export const PasteFormPage = () => {
   );
   if (sniffedFormat && sniffedFormat !== format) setFormat(sniffedFormat);
 
-  const stats = composerStats(content);
+  const stats = useMemo(() => composerStats(content), [content]);
 
-  const applyText = (next: string, filename?: string) => {
-    if (utf8Bytes(next) > MAX_PASTE_BYTES) {
-      toast.error("That file is over 1 MB");
-      return;
-    }
-    updateContent(next);
-    if (filename) {
-      const sniffed = sniffFormat(filename);
-      if (sniffed) {
-        setAutoFormat(false);
-        setFormat(sniffed);
-      }
-    }
-  };
-
-  const loadFile = async (file: File) => {
-    if (!isTextFile(file)) {
-      toast.error("Drop a text file");
-      return;
-    }
-    if (file.size > MAX_PASTE_BYTES) {
-      toast.error("That file is over 1 MB");
-      return;
-    }
-    applyText(await file.text(), file.name);
-  };
-
-  const handlePasteClipboard = async () => {
+  const importText = async (file?: File) => {
+    const previous = contentRef.current;
+    setIssue("");
+    setNotice("");
+    setReading(true);
     try {
-      const text = await navigator.clipboard.readText();
-      if (!text.trim()) {
-        toast.error("Clipboard is empty");
-        return;
+      if (file && !isTextFile(file)) return setIssue("Choose a text or code file.");
+      if (file && file.size > MAX_PASTE_BYTES) return setIssue("That file exceeds 1 MiB.");
+      const next = file
+        ? new TextDecoder("utf-8", { fatal: true }).decode(await file.arrayBuffer())
+        : await navigator.clipboard.readText();
+      if (contentRef.current !== previous) return;
+      if (utf8Bytes(next) > MAX_PASTE_BYTES) return setIssue("Clipboard text exceeds 1 MiB.");
+      if (next.includes("\0")) return setIssue("Choose plain text or code without binary data.");
+      if (!next.trim()) return setIssue(file ? "That file is empty." : "Clipboard is empty.");
+      updateContent(next);
+      const detected = file && sniffFormat(file.name);
+      if (detected) {
+        setAutoFormat(false);
+        setFormat(detected);
       }
-      applyText(text);
-      toast.success("Pasted");
-    } catch (error) {
-      const message = error instanceof Error ? error.message : "Unknown error";
-      toast.error("Unable to read clipboard", { description: message });
+      setNotice(file ? "File opened" : "Pasted");
+    } catch {
+      setIssue(
+        file
+          ? "Could not read this file. Choose a UTF-8 text file."
+          : "Clipboard unavailable. Paste directly in the editor.",
+      );
+    } finally {
+      setReading(false);
     }
   };
 
@@ -237,14 +249,18 @@ export const PasteFormPage = () => {
         };
       }
 
-      return createPaste(payload, {
+      const result = await createPaste(payload, {
         sessionToken: token,
         writeCredential: writeCredential.trim() || undefined,
       });
+      return {
+        ...result,
+        shareableUrl: buildPasteShareUrl(result.shareableUrl, "", window.location.origin),
+      };
     },
     onSuccess: (result) => {
       const usedEncryption = encryption;
-      const usedEncryptionKey = encryptionKey;
+      const usedEncryptionKey = encryption === "none" ? "" : encryptionKey;
       try {
         navigator.vibrate?.(16);
       } catch {
@@ -253,52 +269,45 @@ export const PasteFormPage = () => {
       setPasteEncryption(usedEncryption);
       setPasteEncryptionKey(usedEncryptionKey);
       updateContent("");
-      setShareUrl(result.shareableUrl);
+      setShareLink(result.shareableUrl);
       setCreatedPasteId(result.id);
       setShortShareUrl(result.shortUrl ?? null);
-      try {
-        const copied = buildPasteShareUrl(
-          result.shareableUrl,
-          usedEncryption !== "none" ? usedEncryptionKey : "",
-          window.location.origin,
-        );
-        void navigator.clipboard.writeText(copied).then(
-          () => toast.success("Link copied"),
-          () => toast.success("Paste is ready"),
-        );
-      } catch {
-        toast.success("Paste is ready");
-      }
+      // Only plain links auto-copy. Receipts and keys require a separate gesture.
+      if (usedEncryption === "none") void copyLink(result.shareableUrl);
       setEncryptionKey("");
       if (usedEncryption !== "none") {
         setEncryption("none");
       }
     },
     onError: (error: unknown) => {
-      const message = error instanceof Error ? error.message : "Unknown error";
       if (error instanceof ApiError && error.status === 401) {
         setShowWriteToken(true);
-        toast.error("Write token required", { description: message });
+        setIssue("This server requires a write token.");
         return;
       }
-      toast.error("Failed to create paste", { description: message });
+      setIssue("Could not create the paste. Check your connection and try again.");
     },
   });
 
   const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (mutation.isPending || reading || shareLink) return;
     const live = contentRef.current;
+    setIssue("");
+    setNotice("");
+    if (utf8Bytes(live) > MAX_PASTE_BYTES) return setIssue("Shorten your paste to 1 MiB or less.");
     if (!live.trim()) {
-      toast.error("Type something first");
-      document.getElementById("content")?.focus();
+      setIssue("Type or paste something first.");
+      formRef.current
+        ?.querySelector<HTMLElement>(".editor-area textarea, .editor-area [role=textbox]")
+        ?.focus();
       return;
     }
     if (encryption !== "none") {
       const encryptionKeyError = validateEncryptionKey(encryptionKey);
       if (encryptionKeyError) {
-        toast.error("Invalid encryption key", {
-          description: encryptionKeyError,
-        });
+        setOptionsOpen(true);
+        setIssue(encryptionKeyError);
         return;
       }
     }
@@ -308,12 +317,12 @@ export const PasteFormPage = () => {
       });
       return;
     }
-    setShareUrl(null);
+    setShareLink(null);
     mutation.mutate();
   };
 
   const submitForm = () => {
-    formRef.current?.requestSubmit();
+    if (!document.querySelector("[aria-modal=true]")) formRef.current?.requestSubmit();
   };
 
   // ⌘⏎ / Ctrl+⏎ submits the composer from anywhere on the page.
@@ -355,45 +364,30 @@ export const PasteFormPage = () => {
       return;
     }
     setEncryption("none");
+    setEncryptionKey("");
   };
 
-  const shareLink = useMemo(() => {
-    if (!shareUrl) {
-      return null;
-    }
-
-    try {
-      return buildPasteShareUrl(
-        shareUrl,
-        pasteEncryption !== "none" ? pasteEncryptionKey : "",
-        window.location.origin,
-      );
-    } catch {
-      return null;
-    }
-  }, [shareUrl, pasteEncryption, pasteEncryptionKey]);
+  useEffect(() => {
+    if (shareLink) resultHeading.current?.focus();
+  }, [shareLink]);
 
   const shortShareLink = useMemo(() => {
-    if (!shortShareUrl) {
-      return null;
-    }
+    if (!shortShareUrl) return null;
     try {
-      return buildPasteShareUrl(
-        shortShareUrl,
-        pasteEncryption !== "none" ? pasteEncryptionKey : "",
-        window.location.origin,
-      );
+      return buildPasteShareUrl(shortShareUrl, "", window.location.origin);
     } catch {
       return null;
     }
-  }, [shortShareUrl, pasteEncryption, pasteEncryptionKey]);
+  }, [shortShareUrl]);
 
   const handleMintShortLink = async () => {
     if (!createdPasteId || shortShareLink) return;
     try {
       setIsMintingShort(true);
       const minted = await createPasteAlias(createdPasteId);
-      setShortShareUrl(minted.shortUrl ?? minted.shareableUrl);
+      setShortShareUrl(
+        buildPasteShareUrl(minted.shortUrl ?? minted.shareableUrl, "", window.location.origin),
+      );
       toast.success("Short link ready");
     } catch (error) {
       const message = error instanceof Error ? error.message : "Unknown error";
@@ -403,16 +397,15 @@ export const PasteFormPage = () => {
     }
   };
 
-  const handleCopyShareUrl = async () => {
-    const urlToCopy = shareLink;
-    if (!urlToCopy) return;
+  const copyLink = async (url: string) => {
+    setIssue("");
+    setIsCopying(true);
+    setCopyStatus("");
     try {
-      setIsCopying(true);
-      await navigator.clipboard.writeText(urlToCopy);
-      toast.success("Link copied to clipboard");
-    } catch (error) {
-      const message = error instanceof Error ? error.message : "Unknown error";
-      toast.error("Unable to copy link", { description: message });
+      await navigator.clipboard.writeText(url);
+      setCopyStatus("Link copied");
+    } catch {
+      setIssue("Select the link to copy it manually.");
     } finally {
       setIsCopying(false);
     }
@@ -422,32 +415,22 @@ export const PasteFormPage = () => {
     const urlToCopy = shareLink;
     if (!urlToCopy) return;
     try {
-      setIsCopying(true);
       await navigator.clipboard.writeText(whisperNote(urlToCopy));
-      toast.success("Share note copied");
+      setIssue("");
+      setCopyStatus("Share note copied");
     } catch (error) {
       const message = error instanceof Error ? error.message : "Unknown error";
       toast.error("Unable to copy note", { description: message });
-    } finally {
-      setIsCopying(false);
     }
   };
 
-  const handleCopyAgent = async () => {
-    const urlToCopy = shareLink;
-    if (!urlToCopy) return;
+  const handleCopyKey = async () => {
     try {
-      setIsCopying(true);
-      const key = pasteEncryption !== "none" && pasteEncryptionKey ? pasteEncryptionKey : undefined;
-      await navigator.clipboard.writeText(
-        agentReceipt(urlToCopy, key, pasteEncryption !== "none" ? pasteEncryption : undefined),
-      );
-      toast.success("Agent receipt copied");
-    } catch (error) {
-      const message = error instanceof Error ? error.message : "Unknown error";
-      toast.error("Unable to copy agent receipt", { description: message });
-    } finally {
-      setIsCopying(false);
+      await navigator.clipboard.writeText(pasteEncryptionKey);
+      setIssue("");
+      setCopyStatus("Key copied. Send it separately.");
+    } catch {
+      toast.error("Unable to copy key. Allow clipboard access and try again.");
     }
   };
 
@@ -465,7 +448,7 @@ export const PasteFormPage = () => {
       }
       return;
     }
-    await handleCopyShareUrl();
+    await copyLink(urlToShare);
   };
 
   const handleSaveImage = async () => {
@@ -528,7 +511,8 @@ export const PasteFormPage = () => {
   return (
     <form
       ref={formRef}
-      className="flex min-h-0 flex-1 flex-col overflow-hidden"
+      aria-label={shareLink ? "Share paste" : "New paste"}
+      className="workspace flex min-h-0 flex-1 flex-col"
       onSubmit={handleSubmit}
     >
       {shareLink ? (
@@ -536,22 +520,49 @@ export const PasteFormPage = () => {
           className="flex min-h-0 flex-1 flex-col items-center overflow-y-auto px-4 py-6 pb-[max(1.5rem,env(safe-area-inset-bottom))] sm:px-5 sm:py-10"
           aria-label="Paste created"
         >
-          <div className="w-full max-w-md space-y-6">
+          <div className="result my-auto w-full max-w-2xl space-y-4">
             <div className="space-y-2">
               <p className="inline-flex items-center gap-2 text-sm font-medium text-success">
                 <Check className="h-4 w-4" aria-hidden="true" />
-                Live
+                <span role="status">{copyStatus || "Paste created"}</span>
               </p>
-              <h2 className="text-2xl font-medium tracking-tight text-text">
-                Paste is ready to share
-              </h2>
+              <h1
+                tabIndex={-1}
+                ref={resultHeading}
+                className="text-3xl font-semibold tracking-tight outline-none"
+              >
+                {agentMode ? "Agent receipt ready" : "Your link is ready"}
+              </h1>
               <p className="text-sm leading-relaxed text-muted-foreground">
-                Anyone with this link can open it. There is no public listing.
+                {pasteEncryptionKey
+                  ? "This link needs a separate key. Save the key or receipt before leaving."
+                  : "Anyone with the link can read this unlisted paste."}
+                {burnAfterReading
+                  ? " Opening it can burn the paste."
+                  : " Expires in " +
+                    retentionOptions
+                      .find((item) => item.value === retentionMinutes)
+                      ?.label.replace(" (default)", "") +
+                    "."}
               </p>
             </div>
+            {agentMode && (
+              <AgentHandoff
+                url={shareLink}
+                secret={pasteEncryptionKey}
+                algorithm={pasteEncryption}
+                burn={burnAfterReading}
+              />
+            )}
+            {issue && (
+              <p role="alert" className="text-danger">
+                {issue}
+              </p>
+            )}
             <div className="flex flex-col gap-2 sm:flex-row">
               <input
                 id="share-url"
+                type="text"
                 readOnly
                 aria-label="Share link"
                 value={shareLink}
@@ -560,41 +571,49 @@ export const PasteFormPage = () => {
               />
               <button
                 type="button"
-                onClick={handleCopyShareUrl}
+                onClick={() => void copyLink(shareLink)}
                 disabled={isCopying}
                 className="inline-flex h-12 shrink-0 items-center justify-center gap-2 rounded-md bg-accent px-4 text-sm font-medium text-accent-foreground transition hover:opacity-90 disabled:opacity-60 sm:h-11 sm:w-auto"
-                aria-label={isCopying ? "Copying link…" : "Copy link"}
+                aria-label="Copy link"
               >
                 <Copy className="h-4 w-4" aria-hidden="true" />
-                {isCopying ? "Copying" : "Copy"}
+                {isCopying ? "Copying" : "Copy link"}
               </button>
             </div>
-            {shortShareLink ? (
-              <div className="space-y-1">
-                <label htmlFor="short-share-url" className="text-xs text-muted-foreground">
-                  Short link
-                </label>
-                <input
-                  id="short-share-url"
-                  readOnly
-                  aria-label="Short link"
-                  value={shortShareLink}
-                  onFocus={(event) => event.target.select()}
-                  className={`${inputClasses} min-h-12 font-mono text-xs sm:min-h-11`}
-                />
-              </div>
-            ) : (
-              <button
-                type="button"
-                onClick={() => void handleMintShortLink()}
-                disabled={isMintingShort || !createdPasteId}
-                className="inline-flex h-12 items-center justify-center gap-2 rounded-md bg-muted px-3 text-sm text-text disabled:opacity-60 sm:h-11"
-              >
-                <Link2 className="h-4 w-4" aria-hidden="true" />
-                {isMintingShort ? "Making short link…" : "Make short link"}
-              </button>
-            )}
-            <div className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap">
+            <div className="flex flex-wrap items-end gap-2">
+              {pasteEncryptionKey && (
+                <button className="tool" type="button" onClick={handleCopyKey}>
+                  <KeyRound />
+                  Copy encryption key
+                </button>
+              )}
+              {shortShareLink ? (
+                <div className="space-y-1 flex-1 min-w-48">
+                  <label htmlFor="short-share-url" className="text-xs text-muted-foreground">
+                    Short link
+                  </label>
+                  <input
+                    id="short-share-url"
+                    readOnly
+                    aria-label="Short link"
+                    value={shortShareLink}
+                    onFocus={(event) => event.target.select()}
+                    className={`${inputClasses} min-h-12 font-mono text-xs sm:min-h-11`}
+                  />
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => void handleMintShortLink()}
+                  disabled={isMintingShort || !createdPasteId}
+                  className="inline-flex h-12 items-center justify-center gap-2 rounded-md bg-muted px-3 text-sm text-text disabled:opacity-60 sm:h-11"
+                >
+                  <Link2 className="h-4 w-4" aria-hidden="true" />
+                  {isMintingShort ? "Making short link…" : "Make short link"}
+                </button>
+              )}
+            </div>
+            <div className="grid grid-cols-4 gap-2 sm:flex sm:flex-wrap share-actions">
               <button
                 type="button"
                 onClick={handleShareLink}
@@ -639,18 +658,7 @@ export const PasteFormPage = () => {
                 <ScrollText className="h-4 w-4" aria-hidden="true" />
                 Note
               </button>
-              <button
-                type="button"
-                onClick={() => void handleCopyAgent()}
-                disabled={isCopying}
-                className="col-span-2 inline-flex h-12 items-center justify-center gap-2 rounded-md bg-muted px-3 text-sm text-text disabled:opacity-60 sm:col-auto sm:h-11"
-                aria-label="Copy agent receipt"
-              >
-                <Bot className="h-4 w-4" aria-hidden="true" />
-                Agent
-              </button>
             </div>
-            <OpenWithAgents url={shareLink} />
             {showQr && qrDataUrl && (
               <div className="w-fit rounded-lg bg-surface p-2 shadow-soft">
                 <img
@@ -662,25 +670,24 @@ export const PasteFormPage = () => {
                 />
               </div>
             )}
-            {pasteEncryption !== "none" && pasteEncryptionKey && (
-              <div className="space-y-1.5">
-                <label className={fieldLabelClasses} htmlFor="share-key">
-                  Encryption key — share out of band
-                </label>
-                <input
-                  id="share-key"
-                  readOnly
-                  value={pasteEncryptionKey}
-                  onFocus={(event) => event.target.select()}
-                  className={`${inputClasses} font-mono text-xs`}
-                />
-              </div>
+            {!agentMode && (
+              <AgentHandoff
+                url={shareLink}
+                secret={pasteEncryptionKey}
+                algorithm={pasteEncryption}
+                burn={burnAfterReading}
+              />
             )}
-            <div className="flex flex-col gap-2 sm:flex-row">
+            <div className="flex gap-2 border-t border-border pt-4">
               <button
                 type="button"
                 onClick={() => {
-                  setShareUrl(null);
+                  setShareLink(null);
+                  setCopyStatus("");
+                  setIssue("");
+                  setPasteEncryptionKey("");
+                  setAgentMode(false);
+                  setOptionsOpen(false);
                   setShowQr(false);
                   setQrDataUrl(null);
                 }}
@@ -694,287 +701,339 @@ export const PasteFormPage = () => {
                 rel="noopener noreferrer"
                 className="inline-flex h-12 flex-1 items-center justify-center rounded-md text-sm font-medium text-muted-foreground hover:bg-muted hover:text-text sm:h-11"
               >
-                Open
+                Open <ArrowUpRight className="ml-2 size-4" />
               </a>
             </div>
           </div>
         </section>
       ) : (
         <>
-          <label className="sr-only" htmlFor="content">
-            Content
-          </label>
-          <div
-            className={`relative min-h-0 flex-1 overflow-hidden ${isDragging ? "bg-muted/40" : ""}`}
-            onDragEnter={(event) => {
-              event.preventDefault();
-              setIsDragging(true);
-            }}
-            onDragOver={(event) => {
-              event.preventDefault();
-              setIsDragging(true);
-            }}
-            onDragLeave={() => setIsDragging(false)}
-            onDrop={(event) => {
-              event.preventDefault();
-              setIsDragging(false);
-              const file = event.dataTransfer.files[0];
-              if (file) void loadFile(file);
-            }}
-          >
-            <MonacoEditor
-              value={content}
-              onChange={setLiveContent}
-              format={format}
-              height="100%"
-              className="absolute inset-0 h-full min-h-0 w-full"
-            />
-            {isDragging ? (
-              <p className="pointer-events-none absolute inset-0 flex items-center justify-center text-sm text-muted-foreground">
-                Drop to replace the box
-              </p>
-            ) : null}
-          </div>
-        </>
-      )}
-      {!shareLink && (
-        <div className="shrink-0 border-t border-border bg-surface pb-[max(0.75rem,var(--keyboard-inset,0px),env(safe-area-inset-bottom))]">
-          <div className="flex items-center gap-2 px-3 pt-2 text-xs text-muted-foreground sm:px-4">
-            <span>
-              {stats.chars === 0
-                ? "Empty"
-                : `${stats.chars} chars · ${stats.lines} line${stats.lines === 1 ? "" : "s"}`}
-            </span>
-            {stats.bytes > MAX_PASTE_BYTES * 0.9 ? (
-              <span className="text-danger">{Math.ceil(stats.bytes / 1024)} KB / 1024 KB</span>
-            ) : null}
-            <span className="ml-auto flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => fileInputRef.current?.click()}
-                className="text-text underline-offset-2 hover:underline"
-              >
-                Open file
-              </button>
-              <button
-                type="button"
-                onClick={() => void handlePasteClipboard()}
-                className="text-text underline-offset-2 hover:underline"
-              >
-                Paste
-              </button>
-            </span>
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept="text/*,.md,.json,.js,.ts,.py,.rs,.go,.rb,.sh,.yml,.yaml,.sql,.html,.css,.txt"
-              className="hidden"
-              onChange={(event) => {
-                const file = event.target.files?.[0];
-                event.target.value = "";
-                if (file) void loadFile(file);
-              }}
-            />
-          </div>
-          {(showWriteToken || writeCredential) && (
-            <div className="space-y-1.5 px-3 pt-3 sm:px-4">
-              <label className={fieldLabelClasses} htmlFor="write-credential">
-                Write token
-              </label>
-              <input
-                id="write-credential"
-                type="password"
-                autoComplete="off"
-                value={writeCredential}
-                onChange={(event) => {
-                  const next = event.target.value;
-                  setWriteCredential(next);
-                  sessionStorage.setItem("copypaste.write-token", next);
-                }}
-                placeholder="Operator credential for this instance"
-                className={`${inputClasses} min-h-12 sm:min-h-10`}
-              />
-              <p className="text-xs leading-relaxed text-muted-foreground">
-                Sent as X-CopyPaste-Write-Token. Stored only in this browser session.
-              </p>
-            </div>
-          )}
-          {requiresKey && (
-            <div className="space-y-2 px-3 pt-3 sm:px-4">
-              <div className="grid gap-2 sm:grid-cols-[minmax(0,11rem)_minmax(0,1fr)_auto] sm:items-end">
-                <div className="min-w-0">
-                  <label className={fieldLabelClasses} htmlFor="encryption">
-                    Algorithm
-                  </label>
-                  <select
-                    id="encryption"
-                    value={encryption}
-                    onChange={(event) => setEncryption(event.target.value as EncryptionAlgorithm)}
-                    className={`${inputClasses} min-h-12 sm:min-h-10`}
-                  >
-                    {encryptionOptions
-                      .filter((option) => option.value !== "none")
-                      .map((option) => (
-                        <option key={option.value} value={option.value}>
-                          {option.label}
-                        </option>
-                      ))}
-                  </select>
-                </div>
-                <div className="min-w-0">
-                  <label className={fieldLabelClasses} htmlFor="encryptionKey">
-                    Encryption key
-                  </label>
-                  <input
-                    id="encryptionKey"
-                    type="password"
-                    autoComplete="new-password"
-                    value={encryptionKey}
-                    onChange={(event) => setEncryptionKey(event.target.value)}
-                    placeholder="Shared secret or passphrase"
-                    className={`${inputClasses} min-h-12 font-mono sm:min-h-10`}
-                    required
-                  />
-                </div>
-                <button
-                  type="button"
-                  onClick={handleGenerateEncryptionKey}
-                  className="inline-flex h-12 w-full shrink-0 items-center justify-center rounded-md bg-muted px-3 text-sm font-medium text-text hover:bg-border sm:h-10 sm:w-auto"
-                >
-                  Generate
-                </button>
-              </div>
-              <p className="text-xs leading-relaxed text-muted-foreground">
-                Encryption runs on the server. Keys transit over TLS and are not stored.
-              </p>
-            </div>
-          )}
-          <div className="px-3 pt-3 sm:hidden">
+          <div className="workspace-heading">
+            <h1>New paste</h1>
             <button
               type="button"
-              aria-expanded={optionsOpen}
-              onClick={() => setOptionsOpen((value) => !value)}
-              className="flex h-11 w-full items-center justify-between rounded-md bg-muted px-3 text-left text-sm text-text transition active:scale-[0.96]"
+              className="tool"
+              disabled={mutation.isPending}
+              aria-pressed={agentMode}
+              onClick={() => {
+                if (!agentMode && !requiresKey) {
+                  const key = createSecureEncryptionKey();
+                  if (!key) return;
+                  setEncryptionKey(key);
+                  setEncryption("aes256_gcm");
+                  setOptionsOpen(false);
+                }
+                if (!agentMode && requiresKey && validateEncryptionKey(encryptionKey)) {
+                  setIssue("Enter a valid key before selecting AI agent.");
+                  setOptionsOpen(true);
+                  return;
+                }
+                if (agentMode) setOptionsOpen(true);
+                setAgentMode(!agentMode);
+              }}
             >
-              <span className="min-w-0 truncate">
-                {[
-                  formatOptions.find((item) => item.value === format)?.label,
-                  retentionOptions.find((item) => item.value === retentionMinutes)?.label,
-                ]
-                  .filter(Boolean)
-                  .join(" · ")}
-              </span>
-              <ChevronDown
-                className={`h-4 w-4 shrink-0 text-muted-foreground transition-transform ${
-                  optionsOpen ? "rotate-180" : ""
-                }`}
-              />
+              <Bot /> AI agent
             </button>
           </div>
-          <div className="flex flex-col gap-2 px-3 pt-2 sm:flex-row sm:items-end sm:gap-3 sm:px-4 sm:pt-3">
-            <div
-              className={`grid grid-cols-2 gap-2 sm:flex sm:min-w-0 sm:flex-1 sm:items-end ${
-                optionsOpen ? "" : "max-sm:hidden"
-              }`}
-            >
+          {agentMode && (
+            <p className="agent-note" role="status">
+              The server encrypts your paste. After Get link, copy the JSON receipt with its key for
+              a trusted agent.
+            </p>
+          )}
+          <fieldset className="sheet" disabled={mutation.isPending}>
+            <legend className="sr-only">Paste content and sharing options</legend>
+            <div className="toolbar">
+              <CodeXml className="hidden text-accent sm:block" size={20} />
               <DockSelect
                 id="format"
-                label={autoFormat ? "Format · auto" : "Format"}
+                label="Format"
                 value={format}
                 onChange={(value) => {
-                  setAutoFormat(false);
-                  setFormat(value as PasteFormat);
+                  setAutoFormat(value === "auto");
+                  setFormat(value === "auto" ? "plain_text" : (value as PasteFormat));
                 }}
               >
+                <option value="auto">Detect automatically</option>
                 {formatOptions.map((option) => (
                   <option key={option.value} value={option.value}>
                     {option.label}
                   </option>
                 ))}
               </DockSelect>
-
-              <DockSelect
-                id="retention"
-                label="Keep"
-                value={String(retentionMinutes)}
-                onChange={(value) => setRetentionMinutes(Number(value))}
-              >
-                {retentionOptions.map((option) => (
-                  <option key={option.value} value={option.value}>
-                    {option.label}
-                  </option>
-                ))}
-              </DockSelect>
-            </div>
-
-            <div className="grid grid-cols-2 gap-2 sm:flex sm:items-end">
-              <button
-                type="button"
-                role="switch"
-                aria-checked={burnAfterReading}
-                onClick={() => setBurnAfterReading(!burnAfterReading)}
-                title={
-                  burnAfterReading
-                    ? "Burn after reading: best-effort deletion after a successful read; concurrent deployments can race"
-                    : "Burn after reading is off"
-                }
-                className={`inline-flex h-11 w-full items-center justify-center gap-2 self-end rounded-md px-3 text-sm sm:h-10 sm:w-auto ${
-                  burnAfterReading
-                    ? "bg-muted text-danger"
-                    : "bg-muted text-muted-foreground hover:text-text"
-                }`}
-              >
-                <Flame className="h-3.5 w-3.5" aria-hidden="true" />
-                Burn
-              </button>
-
-              <button
-                type="button"
-                onClick={toggleEncryption}
-                aria-pressed={requiresKey}
-                aria-label={
-                  requiresKey ? "Turn encryption off" : "Turn encryption on. Default is none."
-                }
-                title={
-                  requiresKey
-                    ? "Encryption is on. Tap again for none."
-                    : "Encrypt this paste. Default is none."
-                }
-                className={`inline-flex h-11 w-full items-center justify-center gap-2 self-end rounded-md px-3 text-sm sm:h-10 sm:w-auto ${
-                  requiresKey
-                    ? "bg-accent text-accent-foreground"
-                    : "bg-muted text-text hover:bg-border"
-                }`}
-              >
-                <Lock className="h-3.5 w-3.5" aria-hidden="true" />
-                {requiresKey ? encryptionChipLabel[encryption] : "Encrypt · off"}
-              </button>
-            </div>
-
-            <button
-              type="submit"
-              className="hidden h-10 items-center justify-center rounded-lg bg-accent px-5 text-sm font-medium text-accent-foreground transition hover:opacity-90 disabled:opacity-60 sm:inline-flex sm:w-auto sm:flex-none"
-              disabled={mutation.isPending}
-              title="Get link (⌘⏎)"
-            >
-              {mutation.isPending ? "Creating…" : "Get link"}
-              {!mutation.isPending && (
-                <kbd className="ml-2 font-mono text-[10px] opacity-70" aria-hidden="true">
-                  ⌘⏎
-                </kbd>
+              {autoFormat && (
+                <span className="hidden text-xs text-muted-foreground sm:inline">Auto</span>
               )}
-            </button>
-          </div>
-          <div className="px-3 pt-1 sm:hidden">
-            <button
-              type="submit"
-              className="inline-flex h-12 w-full items-center justify-center rounded-lg bg-accent px-5 text-base font-medium text-accent-foreground transition hover:opacity-90 disabled:opacity-60"
-              disabled={mutation.isPending}
+              <button
+                type="button"
+                className="tool ml-auto"
+                disabled={reading}
+                onClick={() => fileInputRef.current?.click()}
+              >
+                <FileUp />
+                Open file
+              </button>
+              <button
+                type="button"
+                disabled={reading}
+                onClick={() => void importText()}
+                className="tool"
+              >
+                <Clipboard />
+                Paste
+              </button>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept={textFileAccept}
+                className="hidden"
+                aria-label="Choose text file"
+                onChange={(event) => {
+                  const file = event.target.files?.[0];
+                  event.target.value = "";
+                  if (file) void importText(file);
+                }}
+              />
+            </div>
+            <label className="sr-only" htmlFor="content">
+              Content
+            </label>
+            <div
+              inert={mutation.isPending}
+              onFocus={() => {
+                if (window.matchMedia?.("(max-width: 820px)").matches) setOptionsOpen(false);
+              }}
+              onPasteCapture={(event) => {
+                if (utf8Bytes(event.clipboardData.getData("text/plain")) > MAX_PASTE_BYTES) {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  setNotice("");
+                  setIssue("Clipboard text exceeds 1 MiB.");
+                }
+              }}
+              onKeyDownCapture={(event) => {
+                if (
+                  event.key === "Enter" &&
+                  (event.metaKey || event.ctrlKey) &&
+                  !event.shiftKey &&
+                  !event.altKey
+                ) {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  submitForm();
+                }
+              }}
+              className={`editor-area relative min-h-0 flex-1 overflow-hidden ${isDragging ? "bg-muted/40" : ""}`}
+              onDragEnter={(event) => {
+                event.preventDefault();
+                setIsDragging(true);
+              }}
+              onDragOver={(event) => {
+                event.preventDefault();
+                setIsDragging(true);
+              }}
+              onDragLeave={() => setIsDragging(false)}
+              onDrop={(event) => {
+                event.preventDefault();
+                setIsDragging(false);
+                const file = event.dataTransfer.files[0];
+                if (file && !reading && !mutation.isPending) void importText(file);
+              }}
             >
-              {mutation.isPending ? "Creating…" : "Get link"}
-            </button>
-          </div>
-        </div>
+              <MonacoEditor
+                value={content}
+                onChange={setLiveContent}
+                format={format}
+                height="100%"
+                className="absolute inset-0 h-full min-h-0 w-full"
+              />
+              {isDragging ? (
+                <p className="pointer-events-none absolute inset-0 flex items-center justify-center text-sm text-muted-foreground">
+                  Drop a text file to replace this paste
+                </p>
+              ) : null}
+            </div>
+            <div className="editor-info">
+              <span className="empty:hidden" role="status">
+                {reading ? "Reading…" : notice}
+              </span>
+              <span>
+                {stats.chars
+                  ? `${stats.chars} chars · ${stats.lines} line${stats.lines === 1 ? "" : "s"}`
+                  : "Drop a text file · 1 MiB max"}
+              </span>
+              {stats.bytes > MAX_PASTE_BYTES * 0.9 && (
+                <span className="text-danger">{Math.ceil(stats.bytes / 1024)} / 1024 KiB</span>
+              )}
+              <span className="ml-auto hidden md:block">
+                Unlisted ·{" "}
+                {requiresKey ? "Server-side encryption" : "Anyone with the link can read"}
+              </span>
+            </div>
+            <div className={optionsOpen ? "settings expanded" : "settings"}>
+              {(showWriteToken || writeCredential) && (
+                <div className="space-y-1.5 px-3 pt-3 sm:px-4">
+                  <label className={fieldLabelClasses} htmlFor="write-credential">
+                    Write token
+                  </label>
+                  <input
+                    id="write-credential"
+                    type="password"
+                    autoComplete="off"
+                    value={writeCredential}
+                    onChange={(event) => {
+                      const next = event.target.value;
+                      setWriteCredential(next);
+                      sessionStorage.setItem("copypaste.write-token", next);
+                    }}
+                    placeholder="Operator credential for this instance"
+                    className={`${inputClasses} min-h-12 sm:min-h-10`}
+                  />
+                  <p className="text-xs leading-relaxed text-muted-foreground">
+                    Sent as X-CopyPaste-Write-Token. Stored only in this browser session.
+                  </p>
+                </div>
+              )}
+              {requiresKey && !agentMode && (
+                <div className="encryption-fields space-y-2 px-3 pt-3 sm:px-4">
+                  <div className="grid gap-2 sm:grid-cols-[minmax(0,11rem)_minmax(0,1fr)_auto] sm:items-end">
+                    <div className="min-w-0">
+                      <label className={fieldLabelClasses} htmlFor="encryption">
+                        Algorithm
+                      </label>
+                      <select
+                        id="encryption"
+                        value={encryption}
+                        onChange={(event) =>
+                          setEncryption(event.target.value as EncryptionAlgorithm)
+                        }
+                        className={`${inputClasses} min-h-12 sm:min-h-10`}
+                      >
+                        {encryptionOptions
+                          .filter((option) => option.value !== "none")
+                          .map((option) => (
+                            <option key={option.value} value={option.value}>
+                              {option.label}
+                            </option>
+                          ))}
+                      </select>
+                    </div>
+                    <div className="min-w-0">
+                      <label className={fieldLabelClasses} htmlFor="encryptionKey">
+                        Encryption key
+                      </label>
+                      <input
+                        id="encryptionKey"
+                        type="password"
+                        autoComplete="new-password"
+                        value={encryptionKey}
+                        onChange={(event) => setEncryptionKey(event.target.value)}
+                        placeholder="Shared secret or passphrase"
+                        className={`${inputClasses} min-h-12 font-mono sm:min-h-10`}
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleGenerateEncryptionKey}
+                      className="inline-flex h-12 w-full shrink-0 items-center justify-center rounded-md bg-muted px-3 text-sm font-medium text-text hover:bg-border sm:h-10 sm:w-auto"
+                    >
+                      Generate
+                    </button>
+                  </div>
+                  <p className="text-xs leading-relaxed text-muted-foreground">
+                    Server-side encryption. Send the key separately from the link.
+                  </p>
+                </div>
+              )}
+            </div>
+            {issue && (
+              <p className="issue" role="alert">
+                {issue}
+              </p>
+            )}
+            {burnAfterReading && (
+              <p className="issue text-warning">
+                Burn tries to delete after one read, including link previews.
+              </p>
+            )}
+            <div className="dock">
+              <button
+                type="button"
+                className="options-toggle"
+                aria-expanded={optionsOpen}
+                aria-controls="paste-options"
+                onClick={() => setOptionsOpen(!optionsOpen)}
+              >
+                <Clock3 size={16} />{" "}
+                {retentionOptions
+                  .find((item) => item.value === retentionMinutes)
+                  ?.label.replace(" (default)", "")}
+                <span>
+                  {burnAfterReading ? "· Burn" : ""} {requiresKey ? "· Encrypted" : "· Unencrypted"}
+                </span>
+                <span className="ml-auto font-semibold">Options</span>
+                <ChevronDown size={16} />
+              </button>
+              <div id="paste-options" className={optionsOpen ? "options expanded" : "options"}>
+                <div className="expiry">
+                  <Clock3 size={17} />
+                  <span>Expires in</span>
+                  <DockSelect
+                    id="retention"
+                    label="Expires in"
+                    value={String(retentionMinutes)}
+                    onChange={(value) => setRetentionMinutes(Number(value))}
+                  >
+                    {retentionOptions.map((option) => (
+                      <option key={option.value} value={option.value}>
+                        {option.label.replace(" (default)", "")}
+                      </option>
+                    ))}
+                  </DockSelect>
+                </div>
+                <button
+                  className="tool"
+                  type="button"
+                  role="switch"
+                  aria-checked={burnAfterReading}
+                  onClick={() => setBurnAfterReading(!burnAfterReading)}
+                >
+                  <Flame />
+                  Burn after reading
+                  <span className="indicator" />
+                </button>
+                <button
+                  className="tool"
+                  type="button"
+                  onClick={() => {
+                    setAgentMode(false);
+                    toggleEncryption();
+                  }}
+                  aria-pressed={requiresKey}
+                  aria-label="Encrypt"
+                >
+                  <Lock />
+                  Encrypt
+                  <span className="indicator" />
+                </button>
+              </div>
+              <button
+                type="submit"
+                className="primary"
+                disabled={mutation.isPending || reading}
+                aria-label="Get link"
+                aria-keyshortcuts="Meta+Enter Control+Enter"
+                title="Get link (⌘ Enter or Ctrl Enter)"
+              >
+                <Link2 />
+                {mutation.isPending ? "Creating…" : "Get link"}
+                <kbd aria-hidden="true">
+                  {/Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl"} ↵
+                </kbd>
+              </button>
+            </div>
+          </fieldset>
+        </>
       )}
     </form>
   );
@@ -995,10 +1054,7 @@ function DockSelect({
 }) {
   return (
     <div className="min-w-0">
-      <label
-        className="mb-1 block text-xs font-medium text-muted-foreground sm:sr-only"
-        htmlFor={id}
-      >
+      <label className="sr-only" htmlFor={id}>
         {label}
       </label>
       <div className="relative">
@@ -1006,7 +1062,7 @@ function DockSelect({
           id={id}
           value={value}
           onChange={(event) => onChange(event.target.value)}
-          className="h-11 w-full appearance-none rounded-md bg-muted px-3 pr-8 text-sm text-text outline-none sm:h-10 sm:w-auto sm:min-w-36"
+          className="picker"
         >
           {children}
         </select>

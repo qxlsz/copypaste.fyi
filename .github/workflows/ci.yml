@@ -100,6 +100,9 @@ jobs:
 
   frontend:
     name: Frontend lint + tests (Node ${{ matrix.node }})
+    outputs:
+      node22: ${{ steps.passed.outputs.node22 }}
+      node26: ${{ steps.passed.outputs.node26 }}
     strategy:
       matrix:
         node: ["22.24.0", "26.13.0"]
@@ -124,6 +127,28 @@ jobs:
         working-directory: frontend
       - name: Verify canonical Vercel policy is synchronized
         run: cmp vercel.json frontend/vercel.json
+      # Each successful matrix leg contributes a distinct output.
+      - id: passed
+        env:
+          NODE_VERSION: ${{ matrix.node }}
+        run: echo "node${NODE_VERSION%%.*}=success" >> "$GITHUB_OUTPUT"
+
+  # Branch protection requires this exact name, even when the matrix is skipped.
+  frontend_required:
+    name: Frontend lint + tests
+    needs: frontend
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require both Node runs to pass
+        env:
+          RESULT: ${{ needs.frontend.result }}
+          NODE22: ${{ needs.frontend.outputs.node22 }}
+          NODE26: ${{ needs.frontend.outputs.node26 }}
+        run: |
+          echo "Frontend matrix: $RESULT, Node 22: ${NODE22:-missing}, Node 26: ${NODE26:-missing}"
+          [[ "$RESULT" == success && "$NODE22" == success && "$NODE26" == success ]]
 
   seo:
     name: SEO files
