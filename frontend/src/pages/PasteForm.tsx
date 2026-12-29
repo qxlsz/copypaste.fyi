@@ -284,6 +284,16 @@ export const PasteFormPage = () => {
       }
     },
     onError: (error: unknown) => {
+      if (
+        error instanceof ApiError &&
+        error.status === 400 &&
+        error.message === "Crypto verification service unreachable"
+      ) {
+        setIssue(
+          "Encryption verification is unavailable. Your draft is still here. Try Get link again later.",
+        );
+        return;
+      }
       if (error instanceof ApiError && error.status === 401) {
         setShowWriteToken(true);
         setIssue("This server requires a write token.");

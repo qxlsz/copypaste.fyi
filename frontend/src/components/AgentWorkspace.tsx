@@ -27,11 +27,12 @@ function examples(host: string) {
         2,
       ),
     },
+    // The CLI posts to Rocket’s root. The hosted frontend serves the app there.
     CLI: {
-      hint: "Send a one-time paste with the copypaste CLI. Keep the JSON output private.",
+      hint: "Start a local Rocket server with copypaste serve in another terminal. Keep the one-time receipt private. The public site cannot open local receipts.",
       file: "shell",
       code: `printf 'Review the draft' | copypaste send \\
-  --host '${host}' \\
+  --host http://127.0.0.1:8000 \\
   --agent --ttl 15m --burn`,
     },
     HTTP: {

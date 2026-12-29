@@ -139,8 +139,12 @@ it("prepares a draft and copies only the selected client example", async () => {
     key: "ArrowRight",
   });
   expect(screen.getByRole("tab", { name: "CLI" })).toHaveFocus();
+  expect(
+    screen.getByText(/public site cannot open local receipts/),
+  ).toBeVisible();
   fireEvent.click(button("Copy example"));
   await screen.findByText("Copied");
+  expect(writeText.mock.calls[1][0]).toContain("--host http://127.0.0.1:8000");
   expect(writeText.mock.calls[1][0]).toContain("--agent --ttl 15m --burn");
   fireEvent.click(screen.getByRole("tab", { name: "HTTP" }));
   writeText.mockRejectedValueOnce(new Error());
