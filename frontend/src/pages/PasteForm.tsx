@@ -927,7 +927,7 @@ export const PasteFormPage = () => {
             )}
             {burnAfterReading && (
               <p className="issue text-warning">
-                Burn tries to delete after one read, including link previews.
+                Link previews can use up the only read. Deletion isn’t guaranteed.
               </p>
             )}
             <div className="dock">
@@ -1012,7 +1012,7 @@ export const PasteFormPage = () => {
                   {retentionOptions
                     .find((item) => item.value === retentionMinutes)
                     ?.label.replace(" (default)", "")}
-                  {burnAfterReading ? " · Burn" : ""} {requiresKey ? "· Encrypted" : ""}
+                  {burnAfterReading ? " · Burn" : ""} · {requiresKey ? "Encrypted" : "Unencrypted"}
                 </span>
                 <ChevronDown size={16} />
               </button>
