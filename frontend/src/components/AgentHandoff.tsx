@@ -10,9 +10,10 @@ interface Props {
   algorithm?: string;
   suggested?: OpenAgentId | null;
   burn?: boolean;
+  primary?: boolean;
 }
 
-export function AgentHandoff({ url, secret, algorithm, suggested, burn }: Props) {
+export function AgentHandoff({ url, secret, algorithm, suggested, burn, primary }: Props) {
   const [status, setStatus] = useState<"idle" | "pending" | "copied" | "error">("idle");
   useEffect(() => {
     if (status !== "copied") return;
@@ -38,7 +39,7 @@ export function AgentHandoff({ url, secret, algorithm, suggested, burn }: Props)
           AI agent
         </h2>
         <button
-          className="tool ml-auto"
+          className={primary ? "primary ml-auto" : "tool ml-auto"}
           type="button"
           onClick={copy}
           disabled={status === "pending"}

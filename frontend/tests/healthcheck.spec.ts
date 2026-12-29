@@ -52,6 +52,172 @@ for (const viewport of [
   test.describe(`composer at ${viewport.width}px`, () => {
     test.use({ viewport });
 
+    test("Agents keeps the draft and cannot submit it with an editor shortcut", async ({
+      page,
+    }) => {
+      let submissions = 0;
+      await page.route("**/api/pastes", (route) => {
+        submissions++;
+        return route.fulfill({ json: {} });
+      });
+      const editor =
+        viewport.width === 390
+          ? page.getByPlaceholder(/Type here/)
+          : page.locator(".monaco-editor .view-lines").first();
+      await editor.click();
+      await page.keyboard.type("draft");
+      const agents = page
+        .getByRole("navigation", { name: "Workspace" })
+        .getByRole("link", { name: "Agents" });
+      await expect(agents).toHaveAttribute("href", "/#agents");
+      await agents.click();
+      await expect(agents).toHaveAttribute("aria-current", "page");
+      await page.keyboard.press("Control+Enter");
+      await page.goBack();
+      if (viewport.width === 390) await expect(editor).toHaveValue("draft");
+      else await expect(editor).toHaveText("draft");
+      expect(submissions).toBe(0);
+    });
+
+    test("prepares a private one-time handoff and reads only on request", async ({
+      page,
+      baseURL,
+    }) => {
+      const button = (name: string) =>
+        page.getByRole("button", { name, exact: true });
+      const agents = page.getByRole("link", { name: "Agents", exact: true });
+      const id = "handoff";
+      const shareableUrl = baseURL + "/p/" + id;
+      let writes = 0;
+      let reads = 0;
+      let key = "";
+      let valid = true;
+      let external = false;
+      page.on("request", (request) => {
+        const url = new URL(request.url());
+        if (url.protocol.startsWith("http") && url.origin !== baseURL)
+          external = true;
+        if (
+          key &&
+          (url.href.includes(key) ||
+            (url.pathname !== "/api/pastes/" + id &&
+              request.headers()["x-paste-key"]))
+        )
+          valid = false;
+      });
+      await page.route("**/api/pastes", (route) => {
+        writes++;
+        const payload = route.request().postDataJSON();
+        key = payload.encryption?.key;
+        valid &&=
+          !!key &&
+          payload.content === "draft" &&
+          payload.format === "markdown" &&
+          payload.retention_minutes === 10 &&
+          payload.burn_after_reading === true;
+        return route.fulfill({ json: { id, shareableUrl } });
+      });
+      await page.route("**/api/pastes/" + id, (route) => {
+        reads++;
+        valid &&= route.request().headers()["x-paste-key"] === key;
+        return reads === 1
+          ? route.fulfill({ json: { id, content: "Synthetic one-time text" } })
+          : route.fulfill({ status: 410 });
+      });
+      await page.evaluate(() => {
+        let clipboard = "";
+        Object.defineProperty(navigator, "clipboard", {
+          value: {
+            writeText: async (text: string) => {
+              clipboard = text;
+            },
+            readText: async () => clipboard,
+          },
+        });
+      });
+      const editor =
+        viewport.width === 390
+          ? page.getByPlaceholder(/Type here/)
+          : page.locator(".monaco-editor .view-lines").first();
+      await editor.click();
+      await page.keyboard.type("draft");
+      await page.getByLabel("Format", { exact: true }).selectOption("markdown");
+      if (viewport.width === 390)
+        await page.getByRole("button", { name: /Options/ }).click();
+      await page.getByLabel("Expires in", { exact: true }).selectOption("10");
+      await page.getByRole("switch", { name: "Burn after reading" }).click();
+      await agents.click();
+      await expect(page).toHaveURL(baseURL + "/#agents");
+      await page.goBack();
+      await expect(editor).toBeVisible();
+      await page.goForward();
+      await button("Prepare agent paste").click();
+      await expect(button("AI agent")).toHaveAttribute("aria-pressed", "true");
+      expect(writes).toBe(0);
+      await button("Get link").click();
+      await expect(button("Copy agent receipt")).toBeVisible();
+      expect(writes).toBe(1);
+      expect(valid).toBe(true);
+      expect(
+        await page.evaluate(
+          async () => !(await navigator.clipboard.readText()),
+        ),
+      ).toBe(true);
+      await button("Copy agent receipt").click();
+      await expect(
+        page.getByText("Receipt copied", { exact: true }),
+      ).toBeVisible();
+      const privateState = () =>
+        page.evaluate(async () => {
+          const { key } = JSON.parse(await navigator.clipboard.readText());
+          return (
+            !!key &&
+            ![
+              document.body.innerHTML,
+              location.href,
+              JSON.stringify(history.state),
+              JSON.stringify(sessionStorage),
+              JSON.stringify(localStorage),
+            ].some((value) => value.includes(key))
+          );
+        });
+      expect(await privateState()).toBe(true);
+      await agents.click();
+      const field = page.getByLabel("Private receipt JSON");
+      const paste = () =>
+        field.evaluate(async (node) => {
+          const data = new DataTransfer();
+          data.setData("text/plain", await navigator.clipboard.readText());
+          node.dispatchEvent(
+            new ClipboardEvent("paste", {
+              clipboardData: data,
+              bubbles: true,
+              cancelable: true,
+            }),
+          );
+        });
+      await paste();
+      await expect(page.getByText(/Key ••••/)).toBeVisible();
+      await expect(field).toHaveValue("");
+      expect(await privateState()).toBe(true);
+      expect(reads).toBe(0);
+      await button("Read paste").click();
+      await expect(page.getByText("Synthetic one-time text")).toBeVisible();
+      await expect(button("Read paste")).toBeDisabled();
+      expect(reads).toBe(1);
+      await button("Clear").click();
+      await expect(page.getByText("Synthetic one-time text")).toHaveCount(0);
+      await paste();
+      await button("Read paste").click();
+      await expect(
+        page.getByRole("region", { name: "Read a receipt" }).getByRole("alert"),
+      ).toContainText("already consumed");
+      expect(reads).toBe(2);
+      expect(await privateState()).toBe(true);
+      expect(valid).toBe(true);
+      expect(external).toBe(false);
+    });
+
     test("immediate Paste replaces typed text and Get link submits it", async ({
       page,
     }) => {

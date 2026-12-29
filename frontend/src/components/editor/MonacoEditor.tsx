@@ -161,8 +161,15 @@ export const MonacoEditor = ({
     monaco.editor.defineTheme("copypaste-dark", {
       base: "vs-dark",
       inherit: true,
-      rules: [],
+      rules: [
+        { token: "keyword", foreground: "86B9FF" },
+        { token: "comment", foreground: "92ADBD" },
+        { token: "string", foreground: "74EACD" },
+      ],
       colors: {
+        "editor.foreground": "#EDF7FF",
+        "editorCursor.foreground": "#60EFD2",
+        "editorLineNumber.foreground": "#92ADBD",
         "editor.background": "#00000000",
         "editorGutter.background": "#00000000",
         "minimap.background": "#00000000",
@@ -171,8 +178,15 @@ export const MonacoEditor = ({
     monaco.editor.defineTheme("copypaste-light", {
       base: "vs",
       inherit: true,
-      rules: [],
+      rules: [
+        { token: "keyword", foreground: "244CB1" },
+        { token: "comment", foreground: "536977" },
+        { token: "string", foreground: "006B56" },
+      ],
       colors: {
+        "editor.foreground": "#102332",
+        "editorCursor.foreground": "#00725E",
+        "editorLineNumber.foreground": "#536977",
         "editor.background": "#FFFFFF00",
         "editorGutter.background": "#FFFFFF00",
         "minimap.background": "#FFFFFF00",
@@ -282,7 +296,7 @@ export const MonacoEditor = ({
         // Wrap prose; preserve indentation structure for code
         wordWrap: isProseFormat ? "on" : "off",
         automaticLayout: true,
-        smoothScrolling: true,
+        smoothScrolling: !window.matchMedia?.("(prefers-reduced-motion: reduce)").matches,
         renderWhitespace: "none",
         tabSize: 2,
         readOnly,

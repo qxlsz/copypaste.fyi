@@ -119,6 +119,42 @@ describe("App", () => {
     expect(document.body.innerHTML).not.toContain(key);
   });
 
+  it("keeps the agent draft encrypted until a deliberate retry after a verifier outage", async () => {
+    const writeText = vi.fn();
+    vi.stubGlobal("matchMedia", (query: string) => ({ matches: query.includes("max-width") }));
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    const encrypted: boolean[] = [];
+    vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+      if (url !== "/api/pastes") return Response.json({});
+      const payload = JSON.parse(String(init.body));
+      encrypted.push(!!payload.encryption?.key && payload.content === "Keep this draft");
+      if (encrypted.length === 1) {
+        return Response.json(
+          { code: "bad_request", message: "Crypto verification service unreachable" },
+          { status: 400 },
+        );
+      }
+      return Response.json({ id: "retry", shareableUrl: "/p/retry" });
+    });
+    renderApp();
+    const editor = screen.getByPlaceholderText(/Type here/);
+    fireEvent.input(editor, { target: { value: "Keep this draft" } });
+    const agent = screen.getByRole("button", { name: "AI agent" });
+    const submit = screen.getByRole("button", { name: "Get link" });
+    fireEvent.click(agent);
+    fireEvent.click(submit);
+    expect(await screen.findByRole("alert")).toHaveTextContent(/Try Get link again later/);
+    expect(editor).toHaveValue("Keep this draft");
+    expect(agent).toHaveAttribute("aria-pressed", "true");
+    expect(encrypted).toEqual([true]);
+    expect(writeText).not.toHaveBeenCalled();
+    expect(screen.queryByRole("button", { name: "Copy agent receipt" })).toBeNull();
+    fireEvent.click(submit);
+    expect(await screen.findByRole("button", { name: "Copy agent receipt" })).toBeVisible();
+    expect(encrypted).toEqual([true, true]);
+    expect(writeText).not.toHaveBeenCalled();
+  });
+
   it("does not include a discarded encryption key in a plain receipt", async () => {
     const writeText = vi.fn<(text: string) => Promise<void>>().mockResolvedValue(undefined);
     vi.stubGlobal("matchMedia", (query: string) => ({ matches: query.includes("max-width") }));

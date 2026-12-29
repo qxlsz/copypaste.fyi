@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
-import { useLocation } from "react-router-dom";
+import { useNavigate, useLocation } from "react-router-dom";
 import { useMutation } from "@tanstack/react-query";
 import { toast } from "sonner";
 import {
@@ -26,6 +26,8 @@ import {
 import { ApiError, createPaste, createPasteAlias } from "../api/client";
 import type { CreatePastePayload, EncryptionAlgorithm, PasteFormat } from "../api/types";
 import { MonacoEditor } from "../components/editor/MonacoEditor";
+import AgentWorkspace from "../components/AgentWorkspace";
+import { TransferSheet } from "../components/TransferSheet";
 import { AgentHandoff } from "../components/AgentHandoff";
 import { useHotkeys } from "../hooks/useHotkeys";
 import {
@@ -123,6 +125,8 @@ const isPasteFormat = (value: unknown): value is PasteFormat =>
 export const PasteFormPage = () => {
   const { token } = useAuth();
   const location = useLocation();
+  const navigate = useNavigate();
+  const agents = location.hash === "#agents";
   // Seed the editor from router state (fork flow) on mount only; the lazy
   // initializers never re-run, so later navigation state changes can't loop.
   const [content, setContent] = useState(() => {
@@ -280,6 +284,16 @@ export const PasteFormPage = () => {
       }
     },
     onError: (error: unknown) => {
+      if (
+        error instanceof ApiError &&
+        error.status === 400 &&
+        error.message === "Crypto verification service unreachable"
+      ) {
+        setIssue(
+          "Encryption verification is unavailable. Your draft is still here. Try Get link again later.",
+        );
+        return;
+      }
       if (error instanceof ApiError && error.status === 401) {
         setShowWriteToken(true);
         setIssue("This server requires a write token.");
@@ -322,12 +336,14 @@ export const PasteFormPage = () => {
   };
 
   const submitForm = () => {
+    // A hash navigation can precede React committing the new workspace.
+    if (window.location.hash === "#agents") return;
     if (!document.querySelector("[aria-modal=true]")) formRef.current?.requestSubmit();
   };
 
   // ⌘⏎ / Ctrl+⏎ submits the composer from anywhere on the page.
-  useHotkeys({ shortcut: "meta+enter", handler: submitForm });
-  useHotkeys({ shortcut: "ctrl+enter", handler: submitForm });
+  useHotkeys({ shortcut: "meta+enter", handler: submitForm, enabled: !agents });
+  useHotkeys({ shortcut: "ctrl+enter", handler: submitForm, enabled: !agents });
 
   const requiresKey = encryption !== "none";
 
@@ -508,6 +524,45 @@ export const PasteFormPage = () => {
     };
   }, [shareLink, showQr]);
 
+  const newPaste = () => {
+    setShareLink(null);
+    setCopyStatus("");
+    setIssue("");
+    setPasteEncryptionKey("");
+    setAgentMode(false);
+    setOptionsOpen(false);
+    setShowQr(false);
+    setQrDataUrl(null);
+  };
+
+  const composeForAgent = () => {
+    if (mutation.isPending) return;
+    if (!requiresKey) {
+      const key = createSecureEncryptionKey();
+      if (!key) return;
+      if (shareLink) newPaste();
+      setEncryptionKey(key);
+      setEncryption("aes256_gcm");
+    } else if (validateEncryptionKey(encryptionKey)) {
+      setIssue("Enter a valid key before selecting AI agent.");
+      setOptionsOpen(true);
+      return;
+    }
+    setOptionsOpen(false);
+    setAgentMode(true);
+  };
+
+  if (agents) {
+    return (
+      <AgentWorkspace
+        onCompose={() => {
+          composeForAgent();
+          navigate("/");
+        }}
+      />
+    );
+  }
+
   return (
     <form
       ref={formRef}
@@ -548,6 +603,7 @@ export const PasteFormPage = () => {
             </div>
             {agentMode && (
               <AgentHandoff
+                primary
                 url={shareLink}
                 secret={pasteEncryptionKey}
                 algorithm={pasteEncryption}
@@ -573,7 +629,7 @@ export const PasteFormPage = () => {
                 type="button"
                 onClick={() => void copyLink(shareLink)}
                 disabled={isCopying}
-                className="inline-flex h-12 shrink-0 items-center justify-center gap-2 rounded-md bg-accent px-4 text-sm font-medium text-accent-foreground transition hover:opacity-90 disabled:opacity-60 sm:h-11 sm:w-auto"
+                className={agentMode ? "tool" : "primary"}
                 aria-label="Copy link"
               >
                 <Copy className="h-4 w-4" aria-hidden="true" />
@@ -681,16 +737,7 @@ export const PasteFormPage = () => {
             <div className="flex gap-2 border-t border-border pt-4">
               <button
                 type="button"
-                onClick={() => {
-                  setShareLink(null);
-                  setCopyStatus("");
-                  setIssue("");
-                  setPasteEncryptionKey("");
-                  setAgentMode(false);
-                  setOptionsOpen(false);
-                  setShowQr(false);
-                  setQrDataUrl(null);
-                }}
+                onClick={newPaste}
                 className="inline-flex h-12 flex-1 items-center justify-center rounded-md bg-muted text-sm font-medium sm:h-11"
               >
                 New paste
@@ -710,35 +757,38 @@ export const PasteFormPage = () => {
         <>
           <div className="workspace-heading">
             <h1>New paste</h1>
-            <button
-              type="button"
-              className="tool"
-              disabled={mutation.isPending}
-              aria-pressed={agentMode}
-              onClick={() => {
-                if (!agentMode && !requiresKey) {
-                  const key = createSecureEncryptionKey();
-                  if (!key) return;
-                  setEncryptionKey(key);
-                  setEncryption("aes256_gcm");
-                  setOptionsOpen(false);
-                }
-                if (!agentMode && requiresKey && validateEncryptionKey(encryptionKey)) {
-                  setIssue("Enter a valid key before selecting AI agent.");
-                  setOptionsOpen(true);
-                  return;
-                }
-                if (agentMode) setOptionsOpen(true);
-                setAgentMode(!agentMode);
-              }}
-            >
-              <Bot /> AI agent
-            </button>
+            <div className="delivery" role="group" aria-label="Share as">
+              <button
+                type="button"
+                className="tool"
+                title="Share a link with people"
+                aria-pressed={!agentMode}
+                disabled={mutation.isPending}
+                onClick={() => {
+                  if (agentMode) {
+                    setOptionsOpen(true);
+                    setAgentMode(false);
+                  }
+                }}
+              >
+                <Link2 /> Link
+              </button>
+              <button
+                type="button"
+                className="tool"
+                title="Create a private JSON receipt for a trusted agent"
+                aria-pressed={agentMode}
+                disabled={mutation.isPending}
+                onClick={composeForAgent}
+              >
+                <Bot /> AI agent
+              </button>
+            </div>
           </div>
           {agentMode && (
             <p className="agent-note" role="status">
-              The server encrypts your paste. After Get link, copy the JSON receipt with its key for
-              a trusted agent.
+              The server encrypts your paste. Get link creates a private JSON receipt with the key
+              for a trusted agent.
             </p>
           )}
           <fieldset className="sheet" disabled={mutation.isPending}>
@@ -803,6 +853,11 @@ export const PasteFormPage = () => {
               onFocus={() => {
                 if (window.matchMedia?.("(max-width: 820px)").matches) setOptionsOpen(false);
               }}
+              onBlur={() => {
+                // Flush mobile edits before switching workspaces or changing format.
+                window.clearTimeout(idleRef.current);
+                setContent(contentRef.current);
+              }}
               onPasteCapture={(event) => {
                 if (utf8Bytes(event.clipboardData.getData("text/plain")) > MAX_PASTE_BYTES) {
                   event.preventDefault();
@@ -847,6 +902,7 @@ export const PasteFormPage = () => {
                 height="100%"
                 className="absolute inset-0 h-full min-h-0 w-full"
               />
+              {!content && !isDragging && <TransferSheet />}
               {isDragging ? (
                 <p className="pointer-events-none absolute inset-0 flex items-center justify-center text-sm text-muted-foreground">
                   Drop a text file to replace this paste
