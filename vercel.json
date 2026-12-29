@@ -11,7 +11,7 @@
     { "source": "/mcp.json", "destination": "https://copypaste-fyi-withered-darkness-575.fly.dev/mcp.json" },
     { "source": "/health", "destination": "https://copypaste-fyi-withered-darkness-575.fly.dev/health" },
     { "source": "/.well-known/mcp.json", "destination": "https://copypaste-fyi-withered-darkness-575.fly.dev/.well-known/mcp.json" },
-    { "source": "/((?!assets/|api/|mcp|health|llms\\.txt|grok-bot\\.md|install\\.sh|install\\.ps1|theme-boot\\.js|robots\\.txt|sitemap\\.xml|site\\.webmanifest|\\.well-known/).*)", "destination": "/index.html" }
+    { "source": "/((?!assets/|api/|mcp|health|llms\\.txt|grok-bot\\.md|install\\.sh|install\\.ps1|theme-boot\\.js|sw\\.js|robots\\.txt|sitemap\\.xml|site\\.webmanifest|\\.well-known/).*)", "destination": "/index.html" }
   ],
   "headers": [
     {
@@ -59,6 +59,15 @@
     },
     {
       "source": "/p/(.*)",
+      "headers": [
+        {
+          "key": "X-Robots-Tag",
+          "value": "noindex, nofollow, noarchive, nosnippet, noimageindex"
+        }
+      ]
+    },
+    {
+      "source": "/s/(.*)",
       "headers": [
         {
           "key": "X-Robots-Tag",
@@ -115,7 +124,25 @@
       ]
     },
     {
+      "source": "/sw.js",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "no-cache"
+        }
+      ]
+    },
+    {
       "source": "/p/(.*)",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "private, no-store, max-age=0, must-revalidate"
+        }
+      ]
+    },
+    {
+      "source": "/s/(.*)",
       "headers": [
         {
           "key": "Cache-Control",

@@ -1,6 +1,8 @@
 import type {
   CreatePastePayload,
   CreatePasteResponse,
+  RevokePasteResponse,
+  MintClaimCodeResponse,
   StatsSummary,
   AuthChallengeResponse,
   UserPasteListResponse,
@@ -123,7 +125,11 @@ interface AuthProviders {
 
 export const fetchAuthProviders = async (): Promise<AuthProviders | null> => {
   try {
-    const response = await fetch(`${API_BASE}/auth/providers`, { credentials: "omit" });
+    const response = await fetch(`${API_BASE}/auth/providers`, {
+      credentials: "omit",
+      referrerPolicy: "no-referrer",
+      redirect: "error",
+    });
     return response.ok ? await response.json() : null;
   } catch {
     // Provider discovery is optional on public and self-hosted instances.
@@ -202,41 +208,83 @@ export const createPasteAlias = async (id: string): Promise<CreatePasteResponse>
   });
 };
 
-const adminToken = (): string | null => {
-  try {
-    return sessionStorage.getItem("copypaste-admin-token");
-  } catch {
-    return null;
+export const revokePaste = async (
+  id: string,
+  revokeToken: string,
+): Promise<RevokePasteResponse> => {
+  if (!/^[A-Za-z0-9_-]+$/u.test(id)) {
+    throw new Error("Invalid paste id");
   }
+  if (!revokeToken.trim()) {
+    throw new Error("Missing revocation token");
+  }
+  const url = `${API_BASE}/pastes/${encodeURIComponent(id)}`;
+  return jsonFetch<RevokePasteResponse>(url, {
+    ...guardedApiHeaderOptions(url, { "X-Revoke-Token": revokeToken }),
+    method: "DELETE",
+  });
 };
 
-export const setAdminToken = (token: string): void => {
-  sessionStorage.setItem("copypaste-admin-token", token);
+export const mintClaimCode = async (id: string): Promise<MintClaimCodeResponse> => {
+  if (!/^[A-Za-z0-9_-]+$/u.test(id)) {
+    throw new Error("Invalid paste id");
+  }
+  return jsonFetch<MintClaimCodeResponse>(`${API_BASE}/pastes/${id}/claim-code`, {
+    method: "POST",
+    body: "{}",
+  });
 };
 
-export const fetchStatsSummary = async (): Promise<StatsSummary> => {
-  const url = `${API_BASE}/stats/summary`;
-  return jsonFetch<StatsSummary>(url, bearerRequestOptions(url, adminToken()));
+// Stats credentials belong to the mounted page. Never cache a response or
+// include server-supplied diagnostics in UI errors or development logs.
+const readStats = async <T>(path: "traffic" | "summary", token: string, signal: AbortSignal): Promise<T> => {
+  const url = `${API_BASE}/stats/${path}`;
+  const response = await fetch(url, {
+    ...bearerRequestOptions(url, token),
+    credentials: "omit",
+    redirect: "error",
+    referrerPolicy: "no-referrer",
+    cache: "no-store",
+    signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]),
+  });
+  if (!response.ok) throw new ApiError("Stats unavailable", response.status);
+  return response.json();
 };
 
-export interface TrafficSummary {
-  pageviews: number;
-  startedAt?: number;
-  pages: Array<{ name: string; count: number }>;
-  referrers: Array<{ name: string; count: number }>;
-  devices: Array<{ name: string; count: number }>;
-  oses?: Array<{ name: string; count: number }>;
-  countries?: Array<{ name: string; count: number }>;
-}
+export const fetchStatsSummary = async (token: string, signal: AbortSignal) => {
+  const data = await readStats<StatsSummary>("summary", token, signal);
+  if (
+    ![data.totalPastes, data.activePastes, data.expiredPastes, data.timeLockedCount]
+      .every(count => Number.isSafeInteger(count) && count >= 0) ||
+    ![data.formats, data.encryptionUsage, data.createdByDay].every(Array.isArray)
+  ) {
+    throw new Error("Invalid paste snapshot");
+  }
+  return data;
+};
 
-export const fetchTraffic = async (): Promise<TrafficSummary> => {
-  const url = `${API_BASE}/stats/traffic`;
-  return jsonFetch<TrafficSummary>(url, bearerRequestOptions(url, adminToken()));
+export const fetchTraffic = async (token: string, signal: AbortSignal) => {
+  const { pageviews, startedAt } = await readStats<{pageviews: number; startedAt: number}>(
+    "traffic", token, signal,
+  );
+  if (!Number.isSafeInteger(pageviews) || pageviews < 0 || !Number.isSafeInteger(startedAt)) {
+    throw new Error("Invalid traffic counters");
+  }
+  return { pageviews, startedAt };
 };
 
 export const fetchPaste = async (id: string, key?: string): Promise<PasteViewResponse> => {
-  const url = `${API_BASE}/pastes/${encodeURIComponent(id)}`;
+  // A distinct path fails closed on older servers that consume GET by default.
+  const url = `${API_BASE}/pastes/${encodeURIComponent(id)}/preview`;
   return jsonFetch<PasteViewResponse>(url, {
+    ...(key ? guardedApiHeaderOptions(url, { "X-Paste-Key": key }) : undefined),
+  });
+};
+
+export const readOnce = async (id: string, key?: string): Promise<PasteViewResponse> => {
+  const url = `${API_BASE}/pastes/${encodeURIComponent(id)}/read`;
+  return jsonFetch<PasteViewResponse>(url, {
+    method: "POST",
     ...(key ? guardedApiHeaderOptions(url, { "X-Paste-Key": key }) : undefined),
   });
 };

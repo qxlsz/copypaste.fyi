@@ -71,6 +71,57 @@ const failures: Record<number, string> = {
 
 export type ReadResult = { error: string } | { content: string };
 
+const CROCKFORD_RE = /^[0-9A-HJKMNP-TV-Z]{8}$/u;
+
+export function normalizeClaimCode(text: string): string | null {
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.length > 32) return null;
+  const cleaned = trimmed.replace(/[-\s]/gu, "").toUpperCase();
+  const body = cleaned.startsWith("CP") && cleaned.length === 10 ? cleaned.slice(2) : cleaned;
+  if (body.length !== 8) return null;
+  const mapped = body.replace(/O/gu, "0").replace(/[IL]/gu, "1");
+  if (!CROCKFORD_RE.test(mapped)) return null;
+  return `CP-${mapped.slice(0, 4)}-${mapped.slice(4)}`;
+}
+
+export async function claimByCode(
+  code: string,
+  key: string | undefined,
+  signal: AbortSignal,
+): Promise<ReadResult> {
+  try {
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (key?.trim()) {
+      headers["X-Paste-Key"] = key.trim();
+    }
+    const response = await fetch("/api/claim", {
+      method: "POST",
+      mode: "same-origin",
+      redirect: "error",
+      credentials: "omit",
+      cache: "no-store",
+      referrerPolicy: "no-referrer",
+      headers,
+      body: JSON.stringify({ code }),
+      signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]),
+    });
+    if (!response.ok) {
+      return {
+        error:
+          failures[response.status] ??
+          "Claim failed. Check the code and try again.",
+      };
+    }
+    const body: Partial<PasteViewResponse> | null = await response.json();
+    if (typeof body?.content === "string") return { content: body.content };
+    return { error: "Unexpected claim response." };
+  } catch {
+    return {
+      error: "Could not confirm the claim. The code may already be used.",
+    };
+  }
+}
+
 // The shared client can use a remote API base and log response bodies in development.
 export async function readReceipt(
   { id, key }: Receipt,

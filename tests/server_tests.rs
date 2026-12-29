@@ -441,3 +441,112 @@ async fn concurrent_burn_reads_return_at_most_one_body() {
         }
     }
 }
+
+#[rocket::async_test]
+async fn previews_and_head_leave_one_deliberate_read_across_aliases() {
+    use rocket::http::Header;
+    let client = rocket_client_with_store(Arc::new(MemoryPasteStore::new())).await;
+    let created = client
+        .post("/api/pastes")
+        .header(ContentType::JSON)
+        .body(
+            json!({"content":"private fixture","short_link":true,"burn_after_reading":true,
+            "encryption":{"algorithm":"aes256_gcm","key":"fixture-pass"}})
+            .to_string(),
+        )
+        .dispatch()
+        .await
+        .into_json::<serde_json::Value>()
+        .await
+        .unwrap();
+    let id = created["id"].as_str().unwrap();
+    let alias = created["shortUrl"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("/p/")
+        .unwrap();
+    let key = Header::new("X-Paste-Key", "fixture-pass");
+    for name in [id, alias] {
+        let api = format!("/api/pastes/{name}");
+        for path in [
+            format!("/{name}"),
+            format!("/p/{name}"),
+            format!("/raw/{name}"),
+            api.clone(),
+            format!("{api}/preview"),
+        ] {
+            let head = client.head(&path).header(key.clone()).dispatch().await;
+            assert_eq!(head.status(), Status::NoContent);
+            assert_eq!(
+                head.headers().get_one("Cache-Control"),
+                Some("private, no-store")
+            );
+            assert!(head
+                .headers()
+                .get_one("X-Robots-Tag")
+                .unwrap()
+                .contains("noindex"));
+        }
+        for path in [format!("/{name}"), format!("/p/{name}")] {
+            let view = client
+                .get(format!("{path}?read=once"))
+                .header(key.clone())
+                .dispatch()
+                .await;
+            assert_eq!(view.status(), Status::Ok);
+            let html = view.into_string().await.unwrap();
+            assert!(html.contains("Read once"));
+            assert!(!html.contains("private fixture") && !html.contains("fixture-pass"));
+            assert!(!html.split("</head>").next().unwrap().contains(name));
+            let unconfirmed = client
+                .post(&path)
+                .header(ContentType::Form)
+                .body("key=fixture-pass")
+                .dispatch()
+                .await;
+            assert!(unconfirmed
+                .into_string()
+                .await
+                .unwrap()
+                .contains("Read once"));
+        }
+        for request in [
+            client.get(format!("{api}/preview")),
+            client
+                .get(&api)
+                .header(Header::new("X-Requested-With", "XMLHttpRequest")),
+        ] {
+            let response = request.header(key.clone()).dispatch().await;
+            assert_eq!(response.status(), Status::Conflict);
+            let body = response.into_string().await.unwrap();
+            assert!(body.contains("read_once_with_key"));
+            assert!(!body.contains(name) && !body.contains("private fixture"));
+        }
+    }
+    let path = format!("/api/pastes/{alias}/read");
+    let read = || client.post(&path).header(ContentType::JSON);
+    assert_eq!(read().dispatch().await.status(), Status::Unauthorized);
+    assert_eq!(
+        read()
+            .header(Header::new("X-Paste-Key", "wrong"))
+            .dispatch()
+            .await
+            .status(),
+        Status::Forbidden
+    );
+    let opened = read().header(key.clone()).dispatch().await;
+    assert_eq!(opened.status(), Status::Ok);
+    assert!(opened
+        .into_string()
+        .await
+        .unwrap()
+        .contains("private fixture"));
+    assert_eq!(
+        read().header(key).dispatch().await.status(),
+        Status::NotFound
+    );
+    assert_eq!(
+        client.get(format!("/p/{id}")).dispatch().await.status(),
+        Status::NotFound
+    );
+}

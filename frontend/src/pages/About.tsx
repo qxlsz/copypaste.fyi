@@ -11,6 +11,8 @@ const features = [
   ["tor-only", "restrict a paste to .onion access"],
   ["anchoring", "admin-only encrypted-content commitment or plaintext metadata manifest"],
   ["license", "MIT. github.com/qxlsz/copypaste.fyi"],
+  ["live terminal", "cmd | copypaste clip --live streams real-time output and freezes on EOF"],
+  ["shortcuts", "macOS/iOS Apple Shortcut, Raycast script, and zero-leak PWA share target"],
   ["self-host", "brew install qxlsz/copypaste/copypaste, then copypaste serve"],
   ["api", "REST + OpenAPI JSON at /api/openapi.json"],
 ] as const;

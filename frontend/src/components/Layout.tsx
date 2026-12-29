@@ -25,7 +25,10 @@ export const Layout = () => {
   useKeyboardInset();
 
   const agents = location.pathname === "/" && location.hash === "#agents";
-  const isEditorPage = location.pathname === "/" || location.pathname.startsWith("/p/");
+  const isEditorPage =
+    location.pathname === "/" ||
+    location.pathname.startsWith("/p/") ||
+    location.pathname.startsWith("/s/");
 
   const commandActions = useMemo(
     () => [

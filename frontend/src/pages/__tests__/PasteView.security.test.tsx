@@ -10,7 +10,7 @@ import {
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import "@testing-library/jest-dom/vitest";
 
-import { ApiError, fetchPaste } from "../../api/client";
+import { ApiError, fetchPaste, readOnce } from "../../api/client";
 import { PasteViewPage } from "../PasteView";
 
 vi.mock("../../components/editor/MonacoEditor", () => ({
@@ -19,7 +19,7 @@ vi.mock("../../components/editor/MonacoEditor", () => ({
 
 vi.mock("../../api/client", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../api/client")>();
-  return { ...actual, fetchPaste: vi.fn() };
+  return { ...actual, fetchPaste: vi.fn(), readOnce: vi.fn() };
 });
 
 const mockedFetchPaste = vi.mocked(fetchPaste);
@@ -36,6 +36,7 @@ const LocationProbe = () => {
 };
 
 beforeEach(() => {
+  vi.mocked(readOnce).mockReset();
   mockedFetchPaste.mockReset();
   mockedFetchPaste.mockResolvedValue({
     id: "paste-id",
@@ -50,6 +51,61 @@ beforeEach(() => {
 });
 
 describe("PasteView sensitive query lifecycle", () => {
+  it("discards a one-time body on pagehide without fetching it again", async () => {
+    mockedFetchPaste.mockRejectedValue(new ApiError("Confirm", 409, "read_once"));
+    vi.mocked(readOnce).mockResolvedValue({
+      id: "first",
+      format: "plain_text",
+      content: "one-time fixture",
+      createdAt: 1,
+      burnAfterReading: true,
+      encryption: { algorithm: "none", requiresKey: false },
+      torAccessOnly: false,
+    });
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <MemoryRouter initialEntries={["/p/first"]}>
+          <Routes>
+            <Route path="/p/:id" element={<PasteViewPage />} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Read once" }));
+    expect(await screen.findByText("one-time fixture")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Share link" })).toBeNull();
+    fireEvent(window, new Event("pagehide"));
+    expect(await screen.findByLabelText("Paste not found")).toBeInTheDocument();
+    expect(screen.queryByText("one-time fixture")).toBeNull();
+    expect(readOnce).toHaveBeenCalledTimes(1);
+  });
+
+  it("waits for confirmation even with a legacy key and never retries a lost read", async () => {
+    mockedFetchPaste.mockRejectedValue(new ApiError("Confirm", 409, "read_once_with_key"));
+    vi.mocked(readOnce).mockRejectedValue(new Error("disconnected"));
+    const client = new QueryClient();
+    render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter initialEntries={["/p/first#key=synthetic"]}>
+          <LocationProbe />
+          <Routes>
+            <Route path="/p/:id" element={<PasteViewPage />} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    const button = await screen.findByRole("button", { name: "Read once" });
+    expect(button).toHaveAccessibleDescription(/link stops working/);
+    expect(screen.getByTestId("location").textContent).toBe("/p/first");
+    expect(readOnce).not.toHaveBeenCalled();
+    fireEvent.click(button);
+    expect(await screen.findByText("Could not confirm the read")).toBeInTheDocument();
+    window.dispatchEvent(new Event("focus"));
+    window.dispatchEvent(new Event("online"));
+    await client.invalidateQueries();
+    expect(readOnce).toHaveBeenCalledExactlyOnceWith("first", "synthetic");
+  });
+
   it("consumes a legacy key once and removes it from the URL", async () => {
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },

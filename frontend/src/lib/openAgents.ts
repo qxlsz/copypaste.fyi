@@ -1,13 +1,10 @@
-/** Drop fragments and query so Open-with URLs cannot leak a paste key. */
+/** Only canonical paste paths may leave the app. Fail closed on receipts or malformed input. */
 export const publicPasteUrl = (url: string): string => {
-  try {
-    const parsed = new URL(url);
-    parsed.hash = "";
-    parsed.search = "";
-    return parsed.toString();
-  } catch {
-    return url.split("#")[0]?.split("?")[0] ?? url;
+  const parsed = new URL(url, window.location.origin);
+  if (!/^https?:$/u.test(parsed.protocol) || !/^\/p\/[\w-]+$/u.test(parsed.pathname)) {
+    throw new Error("Invalid paste link.");
   }
+  return parsed.origin + parsed.pathname;
 };
 
 /** Prompt handed to another model. Never put an encryption key in this URL. */
@@ -174,6 +171,7 @@ Raw: GET /raw/{id}
 
 ## Rules
 - Type → Get link → share. There is no public listing.
+- Ask before reading. API and raw GETs can use the only read. Never prefetch or retry.
 - Missing, burned, and expired reads are the same 404.
 - Never put tokens in argv, query strings, or chat URLs.
 - Discovery: https://www.copypaste.fyi/.well-known/copypaste.json

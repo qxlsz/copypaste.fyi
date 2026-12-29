@@ -8,7 +8,7 @@ use url::Url;
 const DEFAULT_ALLOWED_ORIGINS: &str = "https://copypaste.fyi,https://www.copypaste.fyi";
 const ALLOWED_METHODS: &str = "GET,POST,PUT,PATCH,DELETE,OPTIONS";
 const ALLOWED_HEADERS: &str =
-    "Content-Type,Authorization,X-Requested-With,X-Paste-Key,X-CopyPaste-Write-Token,X-CopyPaste-Challenge";
+    "Content-Type,Authorization,X-Requested-With,X-Paste-Key,X-Revoke-Token,X-CopyPaste-Write-Token,X-CopyPaste-Challenge,X-Stream-Token,X-Channel-Token,Last-Event-ID,MCP-Protocol-Version";
 const EXPOSED_HEADERS: &str = "Content-Type,Retry-After";
 const MAX_AGE_SECONDS: &str = "86400";
 
@@ -29,6 +29,20 @@ const PASTE_CONTENT_SECURITY_POLICY: &str =
     img-src 'self' data:; font-src 'self'; \
     style-src 'self' 'unsafe-inline'; script-src 'none'; \
     worker-src 'none'; manifest-src 'self'; media-src 'self'";
+
+/// Strict CSP for the bundled React SPA on private share/stream routes (`/p/*`, `/s/*`).
+/// Allows only same-origin hashed scripts and module workers; disallows inline scripts.
+const SPA_PRIVATE_CONTENT_SECURITY_POLICY: &str =
+    "default-src 'self'; base-uri 'none'; object-src 'none'; \
+    frame-src 'none'; frame-ancestors 'none'; form-action 'self'; connect-src 'self'; \
+    img-src 'self' data: blob:; font-src 'self'; \
+    style-src 'self' 'unsafe-inline'; script-src 'self'; \
+    worker-src 'self' blob:; manifest-src 'self'; media-src 'self'";
+
+/// Request-local marker set when a private route (`/p/*` or `/s/*`) serves the
+/// bundled React SPA shell instead of static server-rendered paste HTML.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ServedSpaShell(pub bool);
 
 const PERMISSIONS_POLICY: &str = "accelerometer=(), ambient-light-sensor=(), autoplay=(), \
     battery=(), camera=(), display-capture=(), geolocation=(), gyroscope=(), \
@@ -66,7 +80,7 @@ fn allowed_origins() -> Vec<String> {
     source.split(',').filter_map(normalize_origin).collect()
 }
 
-fn allowed_request_origin(request: &Request<'_>) -> Option<String> {
+pub(super) fn allowed_request_origin(request: &Request<'_>) -> Option<String> {
     let request_origin = request.headers().get_one("Origin")?;
     let normalized = normalize_origin(request_origin)?;
     allowed_origins()
@@ -75,7 +89,7 @@ fn allowed_request_origin(request: &Request<'_>) -> Option<String> {
         .then_some(normalized)
 }
 
-fn is_generated_paste_id(segment: &str) -> bool {
+pub(super) fn is_generated_paste_id(segment: &str) -> bool {
     let slug_parts: Vec<_> = segment.split('-').collect();
     let is_readable_slug = slug_parts.len() == 3
         && !slug_parts[0].is_empty()
@@ -96,7 +110,10 @@ fn is_generated_paste_id(segment: &str) -> bool {
 fn is_paste_route(path: &str) -> bool {
     path == "/api/pastes"
         || path.starts_with("/api/pastes/")
+        || path == "/api/streams"
+        || path.starts_with("/api/streams/")
         || path.starts_with("/p/")
+        || path.starts_with("/s/")
         || path.starts_with("/raw/")
         || path
             .strip_prefix('/')
@@ -128,7 +145,12 @@ fn is_private_route(path: &str) -> bool {
             "/api/workspaces",
             "/api/stats",
             "/stats",
+            "/api/metrics",
+            "/metrics",
             "/api/collect",
+            "/api/claim",
+            "/api/channels",
+            "/api/tokens",
             "/mcp",
         ]
         .iter()
@@ -164,12 +186,17 @@ impl Fairing for Cors {
         set_security_headers(response);
 
         let path = request.uri().path().as_str();
+        let served_spa_shell = request.local_cache(ServedSpaShell::default).0;
         let is_paste_response = is_paste_route(path)
             || (path == "/" && matches!(request.method(), Method::Post | Method::Put));
         if is_paste_response {
             response.set_header(Header::new(
                 "Content-Security-Policy",
-                PASTE_CONTENT_SECURITY_POLICY,
+                if served_spa_shell {
+                    SPA_PRIVATE_CONTENT_SECURITY_POLICY
+                } else {
+                    PASTE_CONTENT_SECURITY_POLICY
+                },
             ));
             response.set_header(Header::new(
                 "X-Robots-Tag",

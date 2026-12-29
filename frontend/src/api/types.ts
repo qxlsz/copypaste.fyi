@@ -38,6 +38,10 @@ export interface CreatePastePayload {
   };
   burn_after_reading?: boolean;
   short_link?: boolean;
+  zero_knowledge?: boolean;
+  claim_code?: boolean;
+  claim_code_ttl_seconds?: number;
+  content_type?: string;
   time_lock?: {
     not_before?: string;
     not_after?: string;
@@ -52,6 +56,23 @@ export interface CreatePasteResponse {
   /** Only present when `live: true` was set in the request. */
   token?: string;
   isLive: boolean;
+  /** One-time sender revocation secret; held in memory only. */
+  revokeToken?: string;
+  zeroKnowledge?: boolean;
+  claimCode?: string;
+  claimCodeExpiresAt?: number;
+  contentType?: string;
+}
+
+export interface RevokePasteResponse {
+  id: string;
+  revoked: boolean;
+}
+
+export interface MintClaimCodeResponse {
+  id: string;
+  claimCode: string;
+  expiresAt: number;
 }
 
 export interface AuthChallengeResponse {

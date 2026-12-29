@@ -26,3 +26,11 @@ describe("whisperNote", () => {
     expect(JSON.stringify(payload)).not.toContain("encryption");
   });
 });
+
+it("removes all private URL fields and rejects receipt text", () => {
+  const clean = "https://example.test/p/id";
+  const link = "https://user:fixture@example.test/p/id?key=fixture#key=fixture";
+  expect(whisperNote(link)).toBe(whisperNote(clean));
+  expect(sharePayload(link).url).toBe(clean);
+  expect(() => sharePayload('{"key":"fixture"}')).toThrow("Invalid paste link");
+});

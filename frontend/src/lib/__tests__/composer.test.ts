@@ -36,3 +36,7 @@ describe("composer", () => {
     expect(MAX_PASTE_BYTES).toBe(1048576);
   });
 });
+
+it("distinguishes Unicode code points from UTF-8 bytes", () => {
+  expect(composerStats("😀é\r\n")).toEqual({ chars: 4, lines: 2, bytes: 8 });
+});

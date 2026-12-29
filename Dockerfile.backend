@@ -16,7 +16,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 # Cache downloads separately. Compile once, with the real library and CLI.
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml Cargo.lock build.rs ./
 RUN cargo fetch --locked
 
 # Now copy actual source code
@@ -101,10 +101,31 @@ else\n\
 fi\n\
 ' > /usr/local/bin/start-services.sh && chmod +x /usr/local/bin/start-services.sh
 
-# Create non-root user and fix ownership
+# Ensure freshly mounted Fly ext4 volumes at /data are writable by copypaste (UID 1001)
+# before dropping root privileges permanently with setpriv --no-new-privs.
+RUN printf '%s\n' \
+  '#!/bin/bash' \
+  'set -euo pipefail' \
+  'if [ "$(id -u)" = "0" ]; then' \
+  '  if [ -d /data ]; then' \
+  '    chown copypaste:copypaste /data' \
+  '    chmod 0700 /data' \
+  '    if [ -d /data/db ]; then' \
+  '      chown -R copypaste:copypaste /data/db' \
+  '      chmod 0700 /data/db' \
+  '    fi' \
+  '  fi' \
+  '  exec setpriv --reuid=1001 --regid=1001 --clear-groups --no-new-privs -- "$@"' \
+  'fi' \
+  'exec "$@"' \
+  > /usr/local/bin/entrypoint.sh && chmod 0755 /usr/local/bin/entrypoint.sh
+
+# Create non-root user, private durable data mount directory, and fix ownership
 RUN groupadd --system --gid 1001 copypaste && \
     useradd --system --uid 1001 --gid copypaste --no-create-home copypaste && \
-    chown -R copypaste:copypaste /app
+    mkdir -p /data && \
+    chown -R copypaste:copypaste /app /data && \
+    chmod 0700 /data
 
 # Expose GIT_COMMIT as an OCI label rather than runtime ENV
 ARG GIT_COMMIT
@@ -117,8 +138,8 @@ EXPOSE 8000 8001
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
   CMD ["copypaste", "healthcheck"]
 
-USER copypaste
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
 
-# Fly.io process commands may override this; custom/default image runs use the
-# same subcommand-aware launcher.
+# Fly.io process commands may override CMD; entrypoint drops privileges to
+# UID/GID 1001 (copypaste) after validating /data ownership.
 CMD ["/usr/local/bin/start-services.sh"]

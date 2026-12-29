@@ -193,8 +193,12 @@ impl Config {
         }
         if let Some(v) = env_value("COPYPASTE_STORAGE_BACKEND")? {
             self.storage.backend = v;
+        } else if let Some(v) = env_value("STORAGE_BACKEND")? {
+            self.storage.backend = v;
         }
         if let Some(v) = env_value("COPYPASTE_STORAGE_PATH")? {
+            self.storage.path = v;
+        } else if let Some(v) = env_value("SQLITE_PATH")? {
             self.storage.path = v;
         }
         if let Some(v) = env_value("COPYPASTE_AUTH_TOKEN")? {
@@ -256,9 +260,9 @@ impl Config {
                 "server.max_paste_size must be between 1 byte and 1 MiB".to_string(),
             ));
         }
-        if !matches!(self.storage.backend.as_str(), "memory" | "redis") {
+        if !matches!(self.storage.backend.as_str(), "memory" | "sqlite" | "redis") {
             return Err(ConfigError::ValidationError(format!(
-                "storage.backend must be 'memory' or 'redis', got '{}'",
+                "storage.backend must be 'memory', 'sqlite', or 'redis', got '{}'",
                 self.storage.backend
             )));
         }
@@ -314,9 +318,18 @@ impl Config {
         }
         // create_paste_store() reads COPYPASTE_PERSISTENCE_BACKEND.
         if std::env::var("COPYPASTE_PERSISTENCE_BACKEND").is_err()
+            && std::env::var("STORAGE_BACKEND").is_err()
             && self.storage.backend != "memory"
         {
             std::env::set_var("COPYPASTE_PERSISTENCE_BACKEND", &self.storage.backend);
+        }
+        if self.storage.backend == "sqlite"
+            && !self.storage.path.trim().is_empty()
+            && std::env::var("COPYPASTE_PASTE_SQLITE_PATH").is_err()
+            && std::env::var("SQLITE_PATH").is_err()
+            && std::env::var("COPYPASTE_STORAGE_PATH").is_err()
+        {
+            std::env::set_var("COPYPASTE_STORAGE_PATH", &self.storage.path);
         }
         // Auth middleware reads COPYPASTE_AUTH_TOKEN.
         // A non-empty token in the config file must be enforced; without this bridge
@@ -486,8 +499,9 @@ port = 8000                 # COPYPASTE_PORT     — listen port
 max_paste_size = "1mb"      # COPYPASTE_MAX_PASTE_SIZE uses decimal bytes, e.g. 1048576
 
 [storage]
-backend = "memory"          # COPYPASTE_STORAGE_BACKEND — memory | redis
-path = "./copypaste.db"     # COPYPASTE_STORAGE_PATH
+backend = "memory"          # COPYPASTE_STORAGE_BACKEND — memory | sqlite | redis
+path = "./copypaste.db"     # COPYPASTE_STORAGE_PATH / SQLITE_PATH (used when backend = "sqlite")
+# For SQLite: backend = "sqlite", path = "/data/db/copypaste-pastes.db"
 # For Redis: backend = "redis", url = "https://<database>.upstash.io"
 # Set UPSTASH_REDIS_REST_TOKEN separately through a secret manager.
 

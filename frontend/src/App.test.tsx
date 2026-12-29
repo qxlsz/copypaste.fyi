@@ -4,7 +4,7 @@ import { MemoryRouter } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import "@testing-library/jest-dom/vitest";
 
-import { App } from "./App";
+import AppWithProviders, { App } from "./App";
 import { ThemeProvider } from "./theme/ThemeProvider";
 
 const queryClient = new QueryClient({
@@ -194,4 +194,35 @@ describe("App", () => {
     // Composer primary action
     expect(screen.getAllByRole("button", { name: "Get link" }).length).toBeGreaterThan(0);
   });
+});
+
+it("keeps incoming receipt fields out of first-render requests and warns before creation", async () => {
+  const request = vi.fn<typeof fetch>(async () => Response.json({}));
+  vi.stubGlobal("fetch", request);
+  vi.stubGlobal("matchMedia", (query: string) => ({ matches: query.includes("max-width") }));
+  const params = new URLSearchParams({
+    title: "fixture-title",
+    text: '{"copypaste":1,"key":"fixture-key"}',
+    url: "https://example.test/p/fixture-id",
+    keep: "yes",
+  });
+  history.replaceState(null, "", "/?" + params);
+  try {
+    render(<AppWithProviders />);
+    fireEvent.click(screen.getByRole("button", { name: "Get link" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("private receipt");
+    expect(location.search).toBe("?keep=yes");
+    expect(screen.getByPlaceholderText(/Type here/)).toHaveValue(
+      [params.get("title"), params.get("text"), params.get("url")].join("\n"),
+    );
+    const calls = request.mock.calls;
+    expect(new Set(calls.map(([url]) => url))).toEqual(new Set(["/api/collect", "/api/auth/providers"]));
+    for (const [, init] of calls) {
+      expect(init).toMatchObject({ credentials: "omit", referrerPolicy: "no-referrer", redirect: "error" });
+      expect(JSON.stringify(init)).not.toContain("fixture");
+    }
+  } finally {
+    history.replaceState(null, "", "/");
+    vi.unstubAllGlobals();
+  }
 });

@@ -122,7 +122,9 @@ key or a deterministic hash of short plaintext.
 
 ## Known limitations
 
-- Burn-after-reading is best-effort. Link previews can consume a paste. Concurrent app instances can
+- Burn-after-reading is best-effort. The share page requires confirmation. Direct API and raw
+  GETs, explicit MCP reads and bots submitting the form can still consume the paste.
+  A lost response can spend the only read. Concurrent app instances can
   both read before either deletion completes because the Redis adapter does not use an atomic
   consume operation.
 - Per-ID locks prevent local update/finalize/delete reorder, but they do not coordinate different

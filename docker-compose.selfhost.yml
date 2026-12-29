@@ -1,0 +1,48 @@
+# Minimal single-container self-hosting stack with embedded SPA + durable SQLite.
+# Usage:
+#   docker compose -f docker-compose.selfhost.yml up -d
+#
+# For automatic HTTPS behind Caddy, pair with Caddyfile.example.
+services:
+  copypaste:
+    image: ghcr.io/qxlsz/copypaste:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    user: "65532:65532"
+    ports:
+      - target: 8080
+        published: "${COPYPASTE_HOST_PORT:-8080}"
+        host_ip: "${COPYPASTE_HOST_IP:-127.0.0.1}"
+    volumes:
+      - copypaste_data:/data
+    environment:
+      ROCKET_ADDRESS: "0.0.0.0"
+      ROCKET_PORT: "8080"
+      STORAGE_BACKEND: "sqlite"
+      COPYPASTE_PASTE_SQLITE_PATH: "/data/copypaste-pastes.db"
+      COPYPASTE_SQLITE_PATH: "/data/copypaste.db"
+      COPYPASTE_ALLOWED_ORIGINS: "${COPYPASTE_ALLOWED_ORIGINS:-http://127.0.0.1:${COPYPASTE_HOST_PORT:-8080},http://localhost:${COPYPASTE_HOST_PORT:-8080}}"
+      COPYPASTE_REQUIRE_WRITE_AUTH: "${COPYPASTE_REQUIRE_WRITE_AUTH:-false}"
+      COPYPASTE_AUTH_TOKEN: "${COPYPASTE_AUTH_TOKEN:-}"
+      COPYPASTE_ADMIN_TOKEN: "${COPYPASTE_ADMIN_TOKEN:-}"
+      COPYPASTE_PUBLIC_STATS: "${COPYPASTE_PUBLIC_STATS:-false}"
+      COPYPASTE_BURST_ENABLED: "${COPYPASTE_BURST_ENABLED:-true}"
+      COPYPASTE_RATE_LIMIT_CREATES: "${COPYPASTE_RATE_LIMIT_CREATES:-20}"
+      COPYPASTE_RATE_LIMIT_READS: "${COPYPASTE_RATE_LIMIT_READS:-240}"
+      ROCKET_LOG_LEVEL: "${ROCKET_LOG_LEVEL:-normal}"
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: "1.0"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/copypaste", "healthcheck"]
+      interval: 15s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+
+volumes:
+  copypaste_data:

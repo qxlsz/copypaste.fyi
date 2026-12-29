@@ -1,6 +1,9 @@
 use std::{collections::HashSet, path::PathBuf};
 
-use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine};
+use base64::{
+    engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD},
+    Engine,
+};
 use rocket::{
     catch, catchers,
     data::{Limits, ToByteUnit},
@@ -19,7 +22,8 @@ use rocket::{
 use subtle::ConstantTimeEq;
 
 use crate::{
-    create_paste_store, EncryptionAlgorithm, PasteError, PasteFormat, PasteMetadata,
+    create_paste_store, AggregateMetricBucket, AggregateMetricTotals, AggregateMetricsSummary,
+    EncryptionAlgorithm, MetricEventKind, MetricSource, PasteError, PasteFormat, PasteMetadata,
     PasteMutationError, PersistenceLocator, SharedPasteStore, StoredContent, StoredPaste,
     WebhookConfig,
 };
@@ -27,10 +31,10 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
-use rand::RngExt;
+use rand::{rngs::SysRng, RngExt, TryRng};
 
 use super::api_keys::{
-    ApiKeyStoreOpenError, OwnerBearerToken, RateLimiter, RequireAdminAuth,
+    ApiKeyStoreOpenError, OptionalScopedReadAuth, OwnerBearerToken, RateLimiter, RequireAdminAuth,
     RequireMutationWriteAuth, RequireWriteAuth, SharedApiKeyStore, SharedRateLimiter,
     SqliteApiKeyStore, StaticAuthTokens, WritePrincipal,
 };
@@ -39,22 +43,39 @@ use super::blockchain::{
     default_anchor_relayer, infer_attestation_ref, infer_retention_class, manifest_hash,
     AnchorManifest, AnchorPayload, SharedAnchorRelayer,
 };
-use super::challenge::RequireCreateChallenge;
-use super::cors::{api_preflight, Cors};
+use super::burst::{AdaptiveBurstDefense, BurstDecision, SharedBurstDefense};
+use super::challenge::{RequireCreateChallenge, SharedChallengeStore};
+use super::channels::{ChannelStore, SharedChannelStore};
+use super::claim_codes::{ClaimCodeStore, SharedClaimCodeStore};
+use super::cors::{api_preflight, Cors, ServedSpaShell};
 use super::crypto::{decrypt_content, encrypt_content, DecryptError};
+use super::embedded::{
+    embedded_view_css, has_spa_frontend, resolve_asset, resolve_index_html, static_dir_override,
+    EmbeddedAsset, EmbeddedRootAsset,
+};
 use super::models::{
     AdminDeletePasteResponse, AdminPasteMetadataResponse, AnchorRequest, AnchorResponse, ApiError,
     ApiKeyInfo, AuthChallengeResponse, AuthLoginRequest, AuthLoginResponse, AuthLogoutResponse,
     CreateApiKeyRequest, CreateApiKeyResponse, CreatePasteApiSchema, CreatePasteRequest,
     CreatePasteResponse, EncryptionRequest, FinalizePasteRequest, FinalizePasteResponse,
     ListApiKeysResponse, PasteEncryptionInfo, PasteTimeLockInfo, PasteViewQuery, PasteViewResponse,
-    PersistenceRequest, RevokeApiKeyResponse, StatsSummaryResponse, StegoRequest, TimeLockRequest,
-    UpdatePasteRequest, UpdatePasteResponse, UserPasteCountResponse, UserPasteListItem,
-    UserPasteListResponse, WebhookRequest, WorkspacePasteItem, WorkspacePasteListResponse,
+    PersistenceRequest, RevokeApiKeyResponse, RevokePasteResponse, StatsSummaryResponse,
+    StegoRequest, TimeLockRequest, UpdatePasteRequest, UpdatePasteResponse, UserPasteCountResponse,
+    UserPasteListItem, UserPasteListResponse, WebhookRequest, WorkspacePasteItem,
+    WorkspacePasteListResponse,
 };
 use super::rate_limit::{CreateRateLimit, PasteRateLimiter, ReadRateLimit};
+use super::streams::{self, SharedStreamStore, StreamStore};
+use super::telemetry::{
+    DurableWindowTotals, SharedTelemetry, TelemetryFairing, TelemetrySnapshot, TelemetryStore,
+};
+use super::tokens::{EphemeralTokenStore, SharedEphemeralTokenStore};
+use super::typed_content::{
+    extract_typed_bundle, validate_content_type, validate_typed_bundle, validate_typed_payload,
+    TypedBundle, CONTENT_TYPE_BUNDLE,
+};
 
-struct ClientKey(String);
+pub(super) struct ClientKey(pub(super) String);
 
 #[rocket::async_trait]
 impl<'r> FromRequest<'r> for ClientKey {
@@ -191,6 +212,47 @@ pub fn build_rocket(store: SharedPasteStore) -> Rocket<Build> {
     build_rocket_with_defaults(store, api_key_store)
 }
 
+/// Build Rocket with an explicit adaptive burst defense configuration (useful in tests).
+pub fn build_rocket_with_burst(
+    store: SharedPasteStore,
+    burst_defense: AdaptiveBurstDefense,
+) -> Rocket<Build> {
+    let api_key_store = api_key_store_from_env()
+        .unwrap_or_else(|error| panic!("failed to initialise configured API key store: {error}"));
+    build_rocket_with_components_full(
+        store,
+        api_key_store,
+        PasteRateLimiter::from_env(),
+        StaticAuthTokens::from_env(),
+        FeaturePolicy::from_env(),
+        BlockedPasteIds::from_env(),
+        std::env::var("COPYPASTE_TRUSTED_IP_HEADER")
+            .ok()
+            .filter(|header| !header.is_empty()),
+        burst_defense,
+        std::sync::Arc::new(StreamStore::new()),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn build_rocket_with_stream_store(
+    store: SharedPasteStore,
+    stream_store: SharedStreamStore,
+) -> Rocket<Build> {
+    let api_key_store = std::sync::Arc::new(SqliteApiKeyStore::disabled());
+    build_rocket_with_components_full(
+        store,
+        api_key_store,
+        PasteRateLimiter::new(None, None),
+        StaticAuthTokens::default(),
+        FeaturePolicy::default(),
+        BlockedPasteIds::default(),
+        None,
+        AdaptiveBurstDefense::from_env(),
+        stream_store,
+    )
+}
+
 fn api_key_store_from_env() -> Result<SharedApiKeyStore, ApiKeyStoreOpenError> {
     let store = match std::env::var_os("COPYPASTE_SQLITE_PATH") {
         // An explicitly configured path must open safely; never fall back.
@@ -228,10 +290,41 @@ fn build_rocket_with_components(
     blocked_paste_ids: BlockedPasteIds,
     trusted_ip_header: Option<String>,
 ) -> Rocket<Build> {
+    build_rocket_with_components_full(
+        store,
+        api_key_store,
+        paste_rate_limiter,
+        static_auth_tokens,
+        feature_policy,
+        blocked_paste_ids,
+        trusted_ip_header,
+        AdaptiveBurstDefense::from_env(),
+        std::sync::Arc::new(StreamStore::new()),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_rocket_with_components_full(
+    store: SharedPasteStore,
+    api_key_store: SharedApiKeyStore,
+    paste_rate_limiter: PasteRateLimiter,
+    static_auth_tokens: StaticAuthTokens,
+    feature_policy: FeaturePolicy,
+    blocked_paste_ids: BlockedPasteIds,
+    trusted_ip_header: Option<String>,
+    burst_defense: AdaptiveBurstDefense,
+    stream_store: SharedStreamStore,
+) -> Rocket<Build> {
     let tor_config = TorConfig::from_env();
     let rate_limiter: SharedRateLimiter = std::sync::Arc::new(RateLimiter::new());
     let webhook_client = WebhookClient::new();
     let session_store: SharedSessionStore = std::sync::Arc::new(SessionStore::new());
+    let telemetry_store: SharedTelemetry = std::sync::Arc::new(TelemetryStore::new());
+    let burst_store: SharedBurstDefense = std::sync::Arc::new(burst_defense);
+    let claim_code_store: SharedClaimCodeStore = std::sync::Arc::new(ClaimCodeStore::new());
+    let channel_store: SharedChannelStore = std::sync::Arc::new(ChannelStore::new());
+    let ephemeral_token_store: SharedEphemeralTokenStore =
+        std::sync::Arc::new(EphemeralTokenStore::new());
 
     // Merge onto Rocket's standard figment so ROCKET_ADDRESS / ROCKET_PORT /
     // Rocket.toml still apply — `.configure(Config { ..Default::default() })`
@@ -246,8 +339,9 @@ fn build_rocket_with_components(
         None => figment.merge(("ip_header", false)),
     };
 
-    rocket::custom(figment)
+    let rocket = rocket::custom(figment)
         .manage(store)
+        .manage(stream_store)
         .manage(default_anchor_relayer())
         .manage(tor_config)
         .manage(api_key_store)
@@ -257,11 +351,17 @@ fn build_rocket_with_components(
         .manage(rate_limiter)
         .manage(webhook_client)
         .manage(session_store)
+        .manage(claim_code_store)
+        .manage(channel_store)
+        .manage(ephemeral_token_store)
         .manage(std::sync::Arc::new(
             super::challenge::ChallengeStore::from_env(),
         ))
         .manage(std::sync::Arc::new(super::traffic::TrafficStore::default()))
+        .manage(telemetry_store)
+        .manage(burst_store)
         .manage(paste_rate_limiter)
+        .attach(TelemetryFairing)
         .attach(Cors)
         .register("/", catchers![unauthorized_api])
         .mount(
@@ -270,12 +370,22 @@ fn build_rocket_with_components(
                 api_preflight,
                 index,
                 about,
+                stats_page,
                 create,
                 create_api,
                 create_alias_api,
+                revoke_paste_api,
+                revoke_paste_post_api,
                 update_api,
                 finalize_api,
                 anchor_api,
+                head_share,
+                head_legacy,
+                head_raw,
+                head_api,
+                head_preview,
+                preview_api,
+                read_api,
                 show_api,
                 show_share,
                 show_share_post,
@@ -283,6 +393,11 @@ fn build_rocket_with_components(
                 show_post,
                 show_raw,
                 stats_summary_api,
+                stats_metrics_api,
+                stats_telemetry_api,
+                stats_stream_api,
+                prometheus_metrics_root,
+                prometheus_metrics_api,
                 traffic_api,
                 collect_api,
                 robots_txt,
@@ -297,6 +412,7 @@ fn build_rocket_with_components(
                 user_paste_list_api,
                 workspace_pastes_api,
                 health_api,
+                healthz_api,
                 health_detailed_api,
                 admin_create_key_api,
                 admin_list_keys_api,
@@ -307,14 +423,44 @@ fn build_rocket_with_components(
                 agent_discovery,
                 llms_txt,
                 grok_bot_md,
-                mcp_rpc,
-                mcp_info,
-                mcp_manifest,
-                mcp_well_known,
+                mcp::mcp_rpc,
+                mcp::mcp_info,
+                mcp::mcp_manifest,
+                mcp::mcp_well_known,
+                embedded_assets,
+                embedded_root_asset,
+                static_view_css,
+                agent_routes::claim_paste_api,
+                agent_routes::mint_claim_code_api,
+                agent_routes::create_channel_api,
+                agent_routes::post_channel_message_api,
+                agent_routes::read_channel_messages_api,
+                agent_routes::stream_channel_api,
+                agent_routes::mint_token_api,
+                agent_routes::list_tokens_api,
+                agent_routes::revoke_token_api,
+                streams::create_stream_api,
+                streams::append_stream_api,
+                streams::close_stream_api,
+                streams::get_stream_api,
+                streams::head_stream_api,
+                streams::raw_stream_api,
+                streams::head_stream_events_api,
+                streams::stream_events_api,
+                streams::head_stream_page,
+                streams::show_stream_page,
+                share_target_fallback,
                 spa_fallback
             ],
-        )
-        .mount("/static", FileServer::from("static"))
+        );
+
+    if let Some(dir) = static_dir_override().filter(|d| d.is_dir()) {
+        rocket.mount("/static", FileServer::from(dir))
+    } else if std::path::Path::new("static").is_dir() {
+        rocket.mount("/static", FileServer::from("static"))
+    } else {
+        rocket
+    }
 }
 
 pub async fn launch() -> Result<(), Box<dyn std::error::Error>> {
@@ -341,12 +487,14 @@ pub async fn launch() -> Result<(), Box<dyn std::error::Error>> {
     paths(
         create,
         create_api,
+        revoke_paste_api,
         update_api,
         finalize_api,
         show_api,
         show_share,
         anchor_api,
         stats_summary_api,
+        stats_metrics_api,
         traffic_api,
         auth_challenge_api,
         auth_login_api,
@@ -358,10 +506,36 @@ pub async fn launch() -> Result<(), Box<dyn std::error::Error>> {
         agent_discovery,
         admin_get_paste_api,
         admin_delete_paste_api,
+        agent_routes::claim_paste_api,
+        agent_routes::mint_claim_code_api,
+        agent_routes::create_channel_api,
+        agent_routes::post_channel_message_api,
+        agent_routes::read_channel_messages_api,
+        agent_routes::mint_token_api,
+        agent_routes::list_tokens_api,
+        agent_routes::revoke_token_api,
     ),
     components(schemas(
         CreatePasteApiSchema,
         CreatePasteResponse,
+        RevokePasteResponse,
+        super::models::ClaimPasteRequest,
+        super::models::MintClaimCodeRequest,
+        super::models::MintClaimCodeResponse,
+        super::typed_content::TypedBundle,
+        super::typed_content::TypedBundleFile,
+        super::channels::CreateChannelRequest,
+        super::channels::CreateChannelResponse,
+        super::channels::PostChannelMessageRequest,
+        super::channels::PostChannelMessageResponse,
+        super::channels::ChannelMessage,
+        super::channels::ReadChannelResponse,
+        super::tokens::TokenScope,
+        super::tokens::MintTokenRequest,
+        super::tokens::MintTokenResponse,
+        super::tokens::ScopedTokenInfo,
+        super::tokens::ListTokensResponse,
+        super::tokens::RevokeTokenResponse,
         UpdatePasteRequest,
         UpdatePasteResponse,
         FinalizePasteRequest,
@@ -372,6 +546,10 @@ pub async fn launch() -> Result<(), Box<dyn std::error::Error>> {
         AnchorRequest,
         AnchorResponse,
         StatsSummaryResponse,
+        AggregateMetricsSummary,
+        AggregateMetricTotals,
+        AggregateMetricBucket,
+        MetricSource,
         AuthChallengeResponse,
         AuthLoginRequest,
         AuthLoginResponse,
@@ -423,10 +601,14 @@ struct AgentDiscovery {
     copypaste: u8,
     create: String,
     read: String,
+    claim: String,
+    channels: String,
+    tokens: String,
     write_header: String,
     key_header: String,
     encryption: Vec<EncryptionAlgorithm>,
     formats: Vec<PasteFormat>,
+    content_types: Vec<String>,
     open: std::collections::BTreeMap<String, String>,
     openapi: String,
     llms: String,
@@ -458,394 +640,19 @@ fn grok_bot_md() -> content::RawText<&'static str> {
     content::RawText(include_str!("../../static/grok-bot.md"))
 }
 
-#[get("/mcp")]
-fn mcp_info() -> Json<serde_json::Value> {
-    Json(mcp_manifest_body())
-}
+#[path = "mcp.rs"]
+mod mcp;
 
-#[get("/mcp.json")]
-fn mcp_manifest() -> Json<serde_json::Value> {
-    Json(mcp_manifest_body())
-}
-
-#[get("/.well-known/mcp.json")]
-fn mcp_well_known() -> Json<serde_json::Value> {
-    Json(mcp_manifest_body())
-}
-
-fn mcp_manifest_body() -> serde_json::Value {
-    json!({
-        "copypaste": 1,
-        "mcp": "2.0",
-        "name": "copypaste",
-        "transport": "streamable-http",
-        "discovery": "/.well-known/copypaste.json",
-        "url": "/mcp",
-        "tools": ["create_paste", "read_paste", "mint_alias", "health"],
-        "clients": {
-            "cursor": { "mcpServers": { "copypaste": { "url": "https://www.copypaste.fyi/mcp" } } },
-            "vscode": { "servers": { "copypaste": { "url": "https://www.copypaste.fyi/mcp", "type": "http" } } },
-            "claude": { "mcpServers": { "copypaste": { "url": "https://www.copypaste.fyi/mcp" } } },
-            "chatgpt": "developer mode → MCP → https://www.copypaste.fyi/mcp",
-            "grok": "https://grok.com/connectors"
-        },
-        "note": "POST JSON-RPC to /mcp. Use tools/list for inputs. Pass key privately in tool arguments for server-side AES-256-GCM."
-    })
-}
-
-#[post("/mcp", data = "<body>")]
-#[allow(clippy::too_many_arguments)]
-async fn mcp_rpc(
-    _read: ReadRateLimit,
-    _auth: RequireWriteAuth,
-    limiter: &State<PasteRateLimiter>,
-    store: &State<SharedPasteStore>,
-    features: &State<FeaturePolicy>,
-    blocked: &State<BlockedPasteIds>,
-    onion: OnionAccess,
-    client: ClientKey,
-    body: Json<serde_json::Value>,
-) -> Json<serde_json::Value> {
-    let id = body.get("id").cloned().unwrap_or(json!(null));
-    let method = body.get("method").and_then(|m| m.as_str()).unwrap_or("");
-    let result = match method {
-        "initialize" => json!({
-            "protocolVersion": "2025-03-26",
-            "capabilities": {
-                "tools": { "listChanged": false },
-                "resources": { "listChanged": false },
-                "prompts": { "listChanged": false }
-            },
-            "serverInfo": { "name": "copypaste", "version": env!("CARGO_PKG_VERSION") }
-        }),
-        "notifications/initialized" => {
-            return Json(json!({"jsonrpc":"2.0"}));
-        }
-        "ping" => json!({}),
-        "resources/list" => json!({
-            "resources": [{
-                "uri": "copypaste://discovery",
-                "name": "copypaste protocol",
-                "mimeType": "application/json"
-            }]
-        }),
-        "resources/read" => {
-            let uri = body
-                .get("params")
-                .and_then(|p| p.get("uri"))
-                .and_then(|u| u.as_str())
-                .unwrap_or("");
-            if uri == "copypaste://discovery" || uri.ends_with("/.well-known/copypaste.json") {
-                json!({
-                    "contents": [{
-                        "uri": "copypaste://discovery",
-                        "mimeType": "application/json",
-                        "text": serde_json::to_string(&mcp_manifest_body()).unwrap_or_else(|_| "{}".into())
-                    }]
-                })
-            } else {
-                json!({ "contents": [] })
-            }
-        }
-        "prompts/list" => json!({
-            "prompts": [
-                {
-                    "name": "share_paste",
-                    "description": "Ask the model to store text on this host and return the share URL.",
-                    "arguments": [{ "name": "content", "required": true }]
-                },
-                {
-                    "name": "read_paste",
-                    "description": "Ask the model to fetch a paste by id.",
-                    "arguments": [{ "name": "id", "required": true }]
-                }
-            ]
-        }),
-        "prompts/get" => {
-            let params = body.get("params").cloned().unwrap_or(json!({}));
-            let name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
-            let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
-            let content = arguments
-                .get("content")
-                .and_then(|c| c.as_str())
-                .unwrap_or("");
-            let paste_id = arguments.get("id").and_then(|i| i.as_str()).unwrap_or("");
-            let text = match name {
-                "share_paste" => format!(
-                    "Call create_paste with this text, then give the human the share URL. Never put keys in chat URLs.\n\n{content}"
-                ),
-                "read_paste" => format!(
-                    "Call read_paste with id {paste_id}. If it is encrypted, ask for the key out of band."
-                ),
-                _ => "Unknown prompt.".into(),
-            };
-            json!({
-                "description": name,
-                "messages": [{
-                    "role": "user",
-                    "content": { "type": "text", "text": text }
-                }]
-            })
-        }
-        "tools/list" => json!({
-            "tools": [
-                {
-                    "name": "create_paste",
-                    "description": "Store text on this copypaste host. Optional AES-256-GCM key. Returns id and share URL.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "content": { "type": "string" },
-                            "key": { "type": "string", "description": "If set, encrypt with AES-256-GCM." },
-                            "burn": { "type": "boolean" },
-                            "short": { "type": "boolean", "description": "Also mint a 10-character alphanumeric alias." }
-                        },
-                        "required": ["content"]
-                    }
-                },
-                {
-                    "name": "read_paste",
-                    "description": "Read by id only when requested. Pass key for encrypted pastes. Success consumes a one-time paste.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "id": { "type": "string" },
-                            "key": { "type": "string" }
-                        },
-                        "required": ["id"]
-                    }
-                },
-                {
-                    "name": "mint_alias",
-                    "description": "Mint a 10-character alphanumeric short link for an existing paste id.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": { "id": { "type": "string" } },
-                        "required": ["id"]
-                    }
-                },
-                {
-                    "name": "health",
-                    "description": "Check that this copypaste host is up.",
-                    "inputSchema": { "type": "object", "properties": {} }
-                }
-            ]
-        }),
-        "tools/call" => {
-            let params = body.get("params").cloned().unwrap_or(json!({}));
-            let name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
-            let args = params.get("arguments").cloned().unwrap_or(json!({}));
-            match name {
-                "create_paste" => {
-                    let ip = &client.0;
-                    if !limiter.allow_create(ip) {
-                        json!({
-                            "isError": true,
-                            "content": [{ "type": "text", "text": "Too many creates. Wait a minute." }]
-                        })
-                    } else {
-                        let content = args
-                            .get("content")
-                            .and_then(|c| c.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        let mut request = CreatePasteRequest {
-                            content,
-                            format: None,
-                            retention_minutes: None,
-                            encryption: None,
-                            burn_after_reading: args
-                                .get("burn")
-                                .and_then(|b| b.as_bool())
-                                .unwrap_or(false),
-                            bundle: None,
-                            time_lock: None,
-                            attestation: None,
-                            persistence: None,
-                            webhook: None,
-                            stego: None,
-                            tor_access_only: false,
-                            owner_pubkey_hash: None,
-                            workspace: None,
-                            live: false,
-                            short_link: args
-                                .get("short")
-                                .and_then(|b| b.as_bool())
-                                .unwrap_or(false),
-                        };
-                        if let Some(key) = args.get("key").and_then(|k| k.as_str()) {
-                            if !key.is_empty() {
-                                request.encryption = Some(EncryptionRequest {
-                                    algorithm: EncryptionAlgorithm::Aes256Gcm,
-                                    key: key.to_string(),
-                                });
-                            }
-                        }
-                        match create_paste_internal(
-                            store.inner(),
-                            request,
-                            &onion,
-                            features.inner(),
-                        )
-                        .await
-                        {
-                            Ok(created) => json!({
-                                "content": [{
-                                    "type": "text",
-                                    "text": serde_json::to_string(&json!({
-                                        "id": created.id,
-                                        "url": created.shareable_url,
-                                        "encrypted": args.get("key").and_then(|k| k.as_str()).map(|k| !k.is_empty()).unwrap_or(false)
-                                    })).unwrap_or_else(|_| "{}".into())
-                                }]
-                            }),
-                            Err((_, msg)) => json!({
-                                "isError": true,
-                                "content": [{ "type": "text", "text": msg }]
-                            }),
-                        }
-                    }
-                }
-                "read_paste" => {
-                    let paste_id = args.get("id").and_then(|i| i.as_str()).unwrap_or("");
-                    let key = args.get("key").and_then(|k| k.as_str());
-                    if !is_valid_paste_id(paste_id)
-                        || request_or_canonical_blocked(blocked, store, paste_id).await
-                    {
-                        json!({
-                            "isError": true,
-                            "content": [{ "type": "text", "text": "Paste not found." }]
-                        })
-                    } else {
-                        match store.get_paste(paste_id).await {
-                            Ok(paste) => {
-                                if paste.metadata.tor_access_only && !onion.is_onion() {
-                                    json!({
-                                        "isError": true,
-                                        "content": [{ "type": "text", "text": "Paste not found." }]
-                                    })
-                                } else if paste.metadata.attestation.is_some() {
-                                    json!({
-                                        "isError": true,
-                                        "content": [{ "type": "text", "text": "This paste needs the HTTP read path." }]
-                                    })
-                                } else if super::time::evaluate_time_lock(
-                                    &paste.metadata,
-                                    current_timestamp(),
-                                )
-                                .is_some()
-                                {
-                                    json!({
-                                        "isError": true,
-                                        "content": [{ "type": "text", "text": "Paste not found." }]
-                                    })
-                                } else {
-                                    match decrypt_content(&paste.content, key) {
-                                        Ok(text) => {
-                                            if paste.burn_after_reading {
-                                                match store.delete_paste(paste_id).await {
-                                                    Ok(true) => json!({
-                                                        "content": [{ "type": "text", "text": text }]
-                                                    }),
-                                                    _ => json!({
-                                                        "isError": true,
-                                                        "content": [{ "type": "text", "text": "Unable to consume burn paste." }]
-                                                    }),
-                                                }
-                                            } else {
-                                                json!({
-                                                    "content": [{ "type": "text", "text": text }]
-                                                })
-                                            }
-                                        }
-                                        Err(DecryptError::MissingKey) => json!({
-                                            "isError": true,
-                                            "content": [{ "type": "text", "text": "Encrypted. Pass key." }]
-                                        }),
-                                        Err(_) => json!({
-                                            "isError": true,
-                                            "content": [{ "type": "text", "text": "Unable to decrypt." }]
-                                        }),
-                                    }
-                                }
-                            }
-                            Err(_) => json!({
-                                "isError": true,
-                                "content": [{ "type": "text", "text": "Paste not found." }]
-                            }),
-                        }
-                    }
-                }
-                "mint_alias" => {
-                    let ip = &client.0;
-                    if !limiter.allow_create(ip) {
-                        json!({
-                            "isError": true,
-                            "content": [{ "type": "text", "text": "Too many creates. Wait a minute." }]
-                        })
-                    } else {
-                        let paste_id = args.get("id").and_then(|i| i.as_str()).unwrap_or("");
-                        if !is_valid_paste_id(paste_id)
-                            || request_or_canonical_blocked(blocked, store, paste_id).await
-                        {
-                            json!({
-                                "isError": true,
-                                "content": [{ "type": "text", "text": "Paste not found." }]
-                            })
-                        } else {
-                            match store.get_paste(paste_id).await {
-                                Ok(_) => {
-                                    let related = store.resolve_related_ids(paste_id).await;
-                                    let root = related
-                                        .first()
-                                        .cloned()
-                                        .unwrap_or_else(|| paste_id.to_string());
-                                    match store.add_alias(&root).await {
-                                        Ok(alias) => json!({
-                                            "content": [{
-                                                "type": "text",
-                                                "text": serde_json::to_string(&json!({
-                                                    "id": alias,
-                                                    "url": format!("/p/{alias}")
-                                                })).unwrap_or_else(|_| "{}".into())
-                                            }]
-                                        }),
-                                        Err(_) => json!({
-                                            "isError": true,
-                                            "content": [{ "type": "text", "text": "Unable to mint alias." }]
-                                        }),
-                                    }
-                                }
-                                Err(_) => json!({
-                                    "isError": true,
-                                    "content": [{ "type": "text", "text": "Paste not found." }]
-                                }),
-                            }
-                        }
-                    }
-                }
-                "health" => json!({
-                    "content": [{ "type": "text", "text": "ok" }]
-                }),
-                _ => json!({
-                    "isError": true,
-                    "content": [{ "type": "text", "text": "Unknown tool" }]
-                }),
-            }
-        }
-        _ => {
-            return Json(json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": { "code": -32601, "message": format!("Method not found: {method}") }
-            }));
-        }
-    };
-    Json(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
-}
+#[path = "agent_routes.rs"]
+mod agent_routes;
 
 #[get("/health")]
 async fn health_api() -> Json<HealthResponse> {
+    Json(public_health_response())
+}
+
+#[get("/healthz")]
+async fn healthz_api() -> Json<HealthResponse> {
     Json(public_health_response())
 }
 
@@ -924,6 +731,361 @@ async fn stats_summary_api(
 
 #[utoipa::path(
     get,
+    path = "/api/stats/metrics",
+    params(
+        ("window" = Option<String>, Query, description = "Aggregation window: 1h, 24h (default), or 7d"),
+    ),
+    responses(
+        (status = 200, description = "Persistent coarse aggregate metrics (zero PII, zero IPs, zero paste IDs)", body = AggregateMetricsSummary),
+        (status = 400, description = "Unsupported window parameter", body = ApiError),
+        (status = 429, description = "Read rate limit exceeded"),
+        (status = 503, description = "Metrics store unavailable", body = ApiError),
+    )
+)]
+#[get("/api/stats/metrics?<window>")]
+async fn stats_metrics_api(
+    _rate: ReadRateLimit,
+    _stats: RequireStatsRead,
+    store: &State<SharedPasteStore>,
+    window: Option<String>,
+) -> Result<Json<AggregateMetricsSummary>, (Status, Json<ApiError>)> {
+    let window_seconds = match window
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        None | Some("24h") => 24 * 60 * 60,
+        Some("1h") => 60 * 60,
+        Some("7d") => 7 * 24 * 60 * 60,
+        Some(_) => {
+            return Err((
+                Status::BadRequest,
+                Json(ApiError::new(
+                    "invalid_window",
+                    "Window must be one of: 1h, 24h, 7d",
+                )),
+            ));
+        }
+    };
+    let summary = store.query_metrics(window_seconds).await.map_err(|_| {
+        to_api_err(
+            Status::ServiceUnavailable,
+            "Metrics storage is temporarily unavailable".to_string(),
+        )
+    })?;
+    Ok(Json(summary))
+}
+
+async fn query_durable_windows(store: &SharedPasteStore) -> DurableWindowTotals {
+    let h1 = store
+        .query_metrics(60 * 60)
+        .await
+        .map(|s| s.totals)
+        .unwrap_or_default();
+    let h24 = store
+        .query_metrics(24 * 60 * 60)
+        .await
+        .map(|s| s.totals)
+        .unwrap_or_default();
+    let d7 = store
+        .query_metrics(7 * 24 * 60 * 60)
+        .await
+        .map(|s| s.totals)
+        .unwrap_or_default();
+    DurableWindowTotals { h1, h24, d7 }
+}
+
+async fn build_live_telemetry_snapshot(
+    store: &SharedPasteStore,
+    telemetry: &SharedTelemetry,
+    traffic: &super::traffic::SharedTraffic,
+) -> TelemetrySnapshot {
+    let stats = store.stats().await;
+    let windows = query_durable_windows(store).await;
+    let pageviews = traffic.snapshot().pageviews;
+    telemetry.build_snapshot(store.backend_name(), stats, pageviews, windows)
+}
+
+#[derive(rocket::Responder)]
+struct PrometheusMetricsResponse {
+    body: String,
+    content_type: rocket::http::Header<'static>,
+    cache_control: rocket::http::Header<'static>,
+    robots: rocket::http::Header<'static>,
+}
+
+async fn render_prometheus_response(
+    store: &SharedPasteStore,
+    telemetry: &SharedTelemetry,
+    traffic: &super::traffic::SharedTraffic,
+) -> PrometheusMetricsResponse {
+    let stats = store.stats().await;
+    let windows = query_durable_windows(store).await;
+    let pageviews = traffic.snapshot().pageviews;
+    let body = telemetry.render_prometheus(store.backend_name(), &stats, pageviews, &windows);
+    PrometheusMetricsResponse {
+        body,
+        content_type: rocket::http::Header::new(
+            "Content-Type",
+            "text/plain; version=0.0.4; charset=utf-8",
+        ),
+        cache_control: rocket::http::Header::new("Cache-Control", "private, no-store"),
+        robots: rocket::http::Header::new("X-Robots-Tag", "noindex, nofollow"),
+    }
+}
+
+#[get("/metrics")]
+async fn prometheus_metrics_root(
+    _rate: ReadRateLimit,
+    _stats: RequireStatsRead,
+    store: &State<SharedPasteStore>,
+    telemetry: &State<SharedTelemetry>,
+    traffic: &State<super::traffic::SharedTraffic>,
+) -> PrometheusMetricsResponse {
+    render_prometheus_response(store.inner(), telemetry.inner(), traffic.inner()).await
+}
+
+#[get("/api/metrics")]
+async fn prometheus_metrics_api(
+    _rate: ReadRateLimit,
+    _stats: RequireStatsRead,
+    store: &State<SharedPasteStore>,
+    telemetry: &State<SharedTelemetry>,
+    traffic: &State<super::traffic::SharedTraffic>,
+) -> PrometheusMetricsResponse {
+    render_prometheus_response(store.inner(), telemetry.inner(), traffic.inner()).await
+}
+
+#[get("/api/stats/telemetry")]
+async fn stats_telemetry_api(
+    _rate: ReadRateLimit,
+    _stats: RequireStatsRead,
+    store: &State<SharedPasteStore>,
+    telemetry: &State<SharedTelemetry>,
+    traffic: &State<super::traffic::SharedTraffic>,
+) -> Json<TelemetrySnapshot> {
+    Json(build_live_telemetry_snapshot(store.inner(), telemetry.inner(), traffic.inner()).await)
+}
+
+#[derive(rocket::Responder)]
+struct TelemetrySseResponse<S> {
+    stream: rocket::response::stream::EventStream<S>,
+    cache_control: rocket::http::Header<'static>,
+    robots: rocket::http::Header<'static>,
+    buffering: rocket::http::Header<'static>,
+}
+
+#[get("/api/stats/stream")]
+async fn stats_stream_api(
+    _rate: ReadRateLimit,
+    _stats: RequireStatsRead,
+    store: &State<SharedPasteStore>,
+    telemetry: &State<SharedTelemetry>,
+    traffic: &State<super::traffic::SharedTraffic>,
+    mut shutdown: rocket::Shutdown,
+) -> TelemetrySseResponse<
+    impl rocket::futures::Stream<Item = rocket::response::stream::Event> + 'static,
+> {
+    use rocket::response::stream::{Event, EventStream};
+    use tokio::sync::broadcast::error::RecvError;
+    use tokio::time::{Duration, MissedTickBehavior};
+
+    let store = std::sync::Arc::clone(store.inner());
+    let telemetry = std::sync::Arc::clone(telemetry.inner());
+    let traffic = std::sync::Arc::clone(traffic.inner());
+
+    let stream = EventStream! {
+        let mut rx = telemetry.subscribe();
+        let initial = build_live_telemetry_snapshot(&store, &telemetry, &traffic).await;
+        yield Event::json(&initial).event("snapshot");
+
+        let mut periodic = tokio::time::interval(Duration::from_secs(5));
+        periodic.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        periodic.tick().await;
+
+        let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
+        heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        heartbeat.tick().await;
+
+        loop {
+            tokio::select! {
+                _ = &mut shutdown => break,
+                res = rx.recv() => {
+                    match res {
+                        Ok(()) | Err(RecvError::Lagged(_)) => {
+                            tokio::select! {
+                                _ = &mut shutdown => break,
+                                _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+                            }
+                            while rx.try_recv().is_ok() {}
+                            let snap = build_live_telemetry_snapshot(&store, &telemetry, &traffic).await;
+                            yield Event::json(&snap).event("snapshot");
+                        }
+                        Err(RecvError::Closed) => break,
+                    }
+                }
+                _ = periodic.tick() => {
+                    let snap = build_live_telemetry_snapshot(&store, &telemetry, &traffic).await;
+                    yield Event::json(&snap).event("snapshot");
+                }
+                _ = heartbeat.tick() => {
+                    yield Event::comment("keepalive");
+                }
+            }
+        }
+    };
+
+    TelemetrySseResponse {
+        stream,
+        cache_control: rocket::http::Header::new("Cache-Control", "private, no-store"),
+        robots: rocket::http::Header::new("X-Robots-Tag", "noindex, nofollow"),
+        buffering: rocket::http::Header::new("X-Accel-Buffering", "no"),
+    }
+}
+
+pub(super) async fn record_metric_event(
+    store: &SharedPasteStore,
+    telemetry: &SharedTelemetry,
+    event: MetricEventKind,
+    source: MetricSource,
+) {
+    store.record_metric(event, source).await;
+    telemetry.record_event(event, source);
+}
+
+pub(super) struct ChallengeHeader(pub(super) Option<String>);
+
+#[rocket::async_trait]
+impl<'r> FromRequest<'r> for ChallengeHeader {
+    type Error = ();
+
+    async fn from_request(req: &'r Request<'_>) -> Outcome<Self, Self::Error> {
+        Outcome::Success(Self(
+            req.headers()
+                .get_one("X-CopyPaste-Challenge")
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string),
+        ))
+    }
+}
+
+struct ApiErrorWithRetry {
+    status: Status,
+    body: Json<serde_json::Value>,
+    retry_after: Option<rocket::http::Header<'static>>,
+}
+
+impl<'r> rocket::response::Responder<'r, 'static> for ApiErrorWithRetry {
+    fn respond_to(self, req: &'r Request<'_>) -> rocket::response::Result<'static> {
+        let mut response = self.body.respond_to(req)?;
+        response.set_status(self.status);
+        if let Some(header) = self.retry_after {
+            response.set_header(header);
+        }
+        Ok(response)
+    }
+}
+
+impl From<(Status, Json<ApiError>)> for ApiErrorWithRetry {
+    fn from((status, err): (Status, Json<ApiError>)) -> Self {
+        Self {
+            status,
+            body: Json(serde_json::to_value(err.into_inner()).unwrap_or_default()),
+            retry_after: None,
+        }
+    }
+}
+
+struct PlainErrorWithRetry {
+    status: Status,
+    body: String,
+    retry_after: Option<rocket::http::Header<'static>>,
+}
+
+impl<'r> rocket::response::Responder<'r, 'static> for PlainErrorWithRetry {
+    fn respond_to(self, req: &'r Request<'_>) -> rocket::response::Result<'static> {
+        let mut response = self.body.respond_to(req)?;
+        response.set_status(self.status);
+        if let Some(header) = self.retry_after {
+            response.set_header(header);
+        }
+        Ok(response)
+    }
+}
+
+impl From<(Status, String)> for PlainErrorWithRetry {
+    fn from((status, body): (Status, String)) -> Self {
+        Self {
+            status,
+            body,
+            retry_after: None,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn check_adaptive_burst(
+    burst: &SharedBurstDefense,
+    challenges: &SharedChallengeStore,
+    store: &SharedPasteStore,
+    telemetry: &SharedTelemetry,
+    principal: &WritePrincipal,
+    client_ip: &str,
+    challenge_token: Option<&str>,
+    source: MetricSource,
+) -> Result<(), (u64, bool)> {
+    let challenge_satisfied = challenge_token
+        .filter(|_| !challenges.required())
+        .is_some_and(|token| challenges.consume(token));
+    match burst.check_write(principal, client_ip, challenge_satisfied) {
+        BurstDecision::Allow => Ok(()),
+        BurstDecision::Throttled {
+            retry_after_secs,
+            challenge_escalation,
+            ..
+        } => {
+            telemetry.record_burst_block(source);
+            store
+                .record_metric(MetricEventKind::DeniedRequest, source)
+                .await;
+            Err((retry_after_secs, challenge_escalation))
+        }
+    }
+}
+
+pub(super) struct ClientMetricSource(pub(super) MetricSource);
+
+#[rocket::async_trait]
+impl<'r> FromRequest<'r> for ClientMetricSource {
+    type Error = ();
+
+    async fn from_request(req: &'r Request<'_>) -> Outcome<Self, Self::Error> {
+        let ua = req
+            .headers()
+            .get_one("User-Agent")
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let source = if ua.contains("copypaste")
+            || ua.starts_with("curl/")
+            || ua.starts_with("wget/")
+            || ua.starts_with("httpie/")
+        {
+            MetricSource::Cli
+        } else if req.headers().get_one("Origin").is_some()
+            || req.headers().get_one("Sec-Fetch-Mode").is_some()
+            || ua.contains("mozilla/")
+        {
+            MetricSource::Web
+        } else {
+            MetricSource::Api
+        };
+        Outcome::Success(ClientMetricSource(source))
+    }
+}
+
+#[utoipa::path(
+    get,
     path = "/api/stats/traffic",
     responses((status = 200, description = "First-party visit counts", body = super::traffic::TrafficResponse))
 )]
@@ -965,6 +1127,7 @@ impl<'r> FromRequest<'r> for CollectMeta {
 async fn collect_api(
     _rate: ReadRateLimit,
     traffic: &State<super::traffic::SharedTraffic>,
+    telemetry: &State<SharedTelemetry>,
     body: Json<super::traffic::CollectBody>,
     meta: CollectMeta,
 ) {
@@ -978,6 +1141,7 @@ async fn collect_api(
     let country =
         super::traffic::classify_country(meta.country.as_deref(), body.language.as_deref());
     traffic.record(path, &referrer, device, os, &country);
+    telemetry.notify_update();
 }
 
 #[get("/robots.txt")]
@@ -1598,6 +1762,90 @@ impl<'r> FromRequest<'r> for PasteKeyHeader {
     }
 }
 
+/// Optional `X-Revoke-Token` request header for sender-initiated paste revocation.
+/// Duplicate headers are ambiguous and fail closed.
+pub struct RevokeTokenHeader(pub Option<String>);
+
+#[rocket::async_trait]
+impl<'r> FromRequest<'r> for RevokeTokenHeader {
+    type Error = ();
+
+    async fn from_request(req: &'r Request<'_>) -> Outcome<Self, Self::Error> {
+        let mut values = req.headers().get("X-Revoke-Token");
+        match (values.next(), values.next()) {
+            (Some(value), None) => Outcome::Success(RevokeTokenHeader(Some(value.to_owned()))),
+            (None, None) => Outcome::Success(RevokeTokenHeader(None)),
+            _ => Outcome::Error((Status::BadRequest, ())),
+        }
+    }
+}
+
+// Rocket otherwise dispatches HEAD to GET and only then strips the body.
+#[rocket::head("/p/<_id>")]
+fn head_share(_id: &str) -> Status {
+    Status::NoContent
+}
+
+// Forward unrelated single-segment paths (including /health and /mcp)
+// to Rocket's normal HEAD handling.
+struct LegacyId;
+
+impl<'r> rocket::request::FromParam<'r> for LegacyId {
+    type Error = ();
+
+    fn from_param(id: &'r str) -> Result<Self, Self::Error> {
+        super::cors::is_generated_paste_id(id)
+            .then_some(Self)
+            .ok_or(())
+    }
+}
+
+#[rocket::head("/<_id>")]
+fn head_legacy(_id: LegacyId) -> Status {
+    Status::NoContent
+}
+
+#[rocket::head("/raw/<_id>")]
+fn head_raw(_id: &str) -> Status {
+    Status::NoContent
+}
+
+#[rocket::head("/api/pastes/<_id>")]
+fn head_api(_id: &str) -> Status {
+    Status::NoContent
+}
+
+#[rocket::head("/api/pastes/<_id>/preview")]
+fn head_preview(_id: &str) -> Status {
+    Status::NoContent
+}
+
+enum ReadIntent {
+    Preview,
+    Read,
+}
+
+// Older SPA bundles used the consuming GET with this header. Treat those
+// requests as previews during rollout. Receipt readers use plain GET.
+#[rocket::async_trait]
+impl<'r> FromRequest<'r> for ReadIntent {
+    type Error = ();
+
+    async fn from_request(req: &'r Request<'_>) -> Outcome<Self, Self::Error> {
+        Outcome::Success(
+            if req
+                .headers()
+                .get("X-Requested-With")
+                .any(|v| v.eq_ignore_ascii_case("XMLHttpRequest"))
+            {
+                Self::Preview
+            } else {
+                Self::Read
+            },
+        )
+    }
+}
+
 /// Fetch a paste as JSON.
 ///
 /// Send the decryption key in X-Paste-Key. A successful read consumes a
@@ -1614,6 +1862,7 @@ impl<'r> FromRequest<'r> for PasteKeyHeader {
         (status = 401, description = "Key required", body = ApiError),
         (status = 403, description = "Invalid key", body = ApiError),
         (status = 404, description = "Paste not found, burned, or expired", body = ApiError),
+        (status = 409, description = "Browser preview requires a deliberate read", body = ApiError),
         (status = 423, description = "Outside the time-lock window", body = ApiError),
         (status = 429, description = "Read rate limit exceeded"),
         (status = 503, description = "Paste storage unavailable", body = ApiError),
@@ -1623,6 +1872,7 @@ impl<'r> FromRequest<'r> for PasteKeyHeader {
 #[allow(clippy::too_many_arguments)] // Rocket request guards are handler parameters.
 async fn show_api(
     store: &State<SharedPasteStore>,
+    telemetry: &State<SharedTelemetry>,
     http: &State<WebhookClient>,
     features: &State<FeaturePolicy>,
     blocked: &State<BlockedPasteIds>,
@@ -1630,9 +1880,111 @@ async fn show_api(
     query: PasteViewQuery,
     key_header: PasteKeyHeader,
     onion: OnionAccess,
+    intent: ReadIntent,
+    metric_source: ClientMetricSource,
     _rate: ReadRateLimit,
+    _scoped: OptionalScopedReadAuth,
+) -> Result<Json<PasteViewResponse>, (Status, Json<ApiError>)> {
+    show_api_core(
+        store,
+        telemetry,
+        http,
+        features,
+        blocked,
+        id,
+        query,
+        key_header,
+        onion,
+        intent,
+        metric_source.0,
+    )
+    .await
+}
+
+#[get("/api/pastes/<id>/preview")]
+#[allow(clippy::too_many_arguments)]
+async fn preview_api(
+    store: &State<SharedPasteStore>,
+    telemetry: &State<SharedTelemetry>,
+    http: &State<WebhookClient>,
+    features: &State<FeaturePolicy>,
+    blocked: &State<BlockedPasteIds>,
+    id: String,
+    key_header: PasteKeyHeader,
+    onion: OnionAccess,
+    metric_source: ClientMetricSource,
+    _rate: ReadRateLimit,
+    _scoped: OptionalScopedReadAuth,
+) -> Result<Json<PasteViewResponse>, (Status, Json<ApiError>)> {
+    show_api_core(
+        store,
+        telemetry,
+        http,
+        features,
+        blocked,
+        id,
+        PasteViewQuery::default(),
+        key_header,
+        onion,
+        ReadIntent::Preview,
+        metric_source.0,
+    )
+    .await
+}
+
+#[post("/api/pastes/<id>/read", format = "json")]
+#[allow(clippy::too_many_arguments)]
+async fn read_api(
+    store: &State<SharedPasteStore>,
+    telemetry: &State<SharedTelemetry>,
+    http: &State<WebhookClient>,
+    features: &State<FeaturePolicy>,
+    blocked: &State<BlockedPasteIds>,
+    id: String,
+    key_header: PasteKeyHeader,
+    onion: OnionAccess,
+    metric_source: ClientMetricSource,
+    _rate: ReadRateLimit,
+    _scoped: OptionalScopedReadAuth,
+) -> Result<Json<PasteViewResponse>, (Status, Json<ApiError>)> {
+    show_api_core(
+        store,
+        telemetry,
+        http,
+        features,
+        blocked,
+        id,
+        PasteViewQuery::default(),
+        key_header,
+        onion,
+        ReadIntent::Read,
+        metric_source.0,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn show_api_core(
+    store: &State<SharedPasteStore>,
+    telemetry: &State<SharedTelemetry>,
+    http: &State<WebhookClient>,
+    features: &State<FeaturePolicy>,
+    blocked: &State<BlockedPasteIds>,
+    id: String,
+    query: PasteViewQuery,
+    key_header: PasteKeyHeader,
+    onion: OnionAccess,
+    intent: ReadIntent,
+    source: MetricSource,
 ) -> Result<Json<PasteViewResponse>, (Status, Json<ApiError>)> {
     if request_or_canonical_blocked(blocked, store, &id).await {
+        record_metric_event(
+            store.inner(),
+            telemetry.inner(),
+            MetricEventKind::DeniedRequest,
+            source,
+        )
+        .await;
         return Err(to_api_err(Status::NotFound, "Paste not found".to_string()));
     }
 
@@ -1707,9 +2059,38 @@ async fn show_api(
         }
     }
 
+    if paste.metadata.is_zero_knowledge && key.is_some() {
+        return Err((
+            Status::BadRequest,
+            Json(ApiError::new(
+                "zk_key_forbidden",
+                "Zero-knowledge pastes decrypt locally; never send keys to the server",
+            )),
+        ));
+    }
+
+    if paste.burn_after_reading && matches!(intent, ReadIntent::Preview) {
+        let code = if matches!(paste.content, StoredContent::Plain { .. }) {
+            "read_once"
+        } else {
+            "read_once_with_key"
+        };
+        return Err((
+            Status::Conflict,
+            Json(ApiError::new(code, "Confirm this one-time read")),
+        ));
+    }
+
     let text = match decrypt_content(&paste.content, key.as_deref()) {
         Ok(text) => text,
         Err(DecryptError::MissingKey) => {
+            record_metric_event(
+                store.inner(),
+                telemetry.inner(),
+                MetricEventKind::DeniedRequest,
+                source,
+            )
+            .await;
             return Err((
                 Status::Unauthorized,
                 Json(ApiError::new(
@@ -1719,6 +2100,13 @@ async fn show_api(
             ));
         }
         Err(DecryptError::InvalidKey) => {
+            record_metric_event(
+                store.inner(),
+                telemetry.inner(),
+                MetricEventKind::DeniedRequest,
+                source,
+            )
+            .await;
             return Err((
                 Status::Forbidden,
                 Json(ApiError::new(
@@ -1729,17 +2117,24 @@ async fn show_api(
         }
     };
 
-    // Burn-after-reading is serialized within this process. A durable deletion
-    // failure is fail-closed; cross-instance reads still require an atomic
-    // shared-store consume primitive to provide an exactly-once guarantee.
+    // Burn-after-reading uses an atomic single-consumer consume_paste primitive
+    // (BEGIN IMMEDIATE DELETE ... RETURNING in SQLite, GETDEL in Redis, write-lock
+    // remove in memory) so concurrent readers never both receive the content.
     if paste.burn_after_reading {
         let webhook_config = features
             .allow_webhooks
             .then(|| paste.metadata.webhook.clone())
             .flatten();
         let mut events_to_fire = Vec::new();
-        match store.delete_paste(&id).await {
-            Ok(true) => {
+        match store.consume_paste(&id).await {
+            Ok(Some(_)) => {
+                record_metric_event(
+                    store.inner(),
+                    telemetry.inner(),
+                    MetricEventKind::BurnRead,
+                    source,
+                )
+                .await;
                 if let Some(config) = webhook_config.clone() {
                     events_to_fire.push((config, WebhookEvent::Viewed));
                 }
@@ -1747,7 +2142,14 @@ async fn show_api(
                     events_to_fire.push((config, WebhookEvent::Consumed));
                 }
             }
-            Ok(false) => {
+            Ok(None) => {
+                record_metric_event(
+                    store.inner(),
+                    telemetry.inner(),
+                    MetricEventKind::DeniedRequest,
+                    source,
+                )
+                .await;
                 return Err(public_paste_absence());
             }
             Err(_) => {
@@ -1770,6 +2172,14 @@ async fn show_api(
                 paste.metadata.bundle_label.clone(),
             );
         }
+    } else {
+        record_metric_event(
+            store.inner(),
+            telemetry.inner(),
+            MetricEventKind::Read,
+            source,
+        )
+        .await;
     }
 
     let encryption = match &paste.content {
@@ -1793,6 +2203,8 @@ async fn show_api(
         }),
     };
 
+    let bundle = extract_typed_bundle(paste.metadata.content_type.as_deref(), &text);
+
     Ok(Json(PasteViewResponse {
         id,
         format: paste.format,
@@ -1803,7 +2215,10 @@ async fn show_api(
         encryption,
         tor_access_only: paste.metadata.tor_access_only,
         is_live: paste.is_live,
+        zero_knowledge: paste.metadata.is_zero_knowledge,
         time_lock,
+        content_type: paste.metadata.content_type,
+        bundle,
     }))
 }
 
@@ -1820,18 +2235,62 @@ async fn show_api(
     )
 )]
 #[post("/", data = "<body>")]
+#[allow(clippy::too_many_arguments)] // Rocket request guards are handler parameters.
 async fn create(
     _rate: CreateRateLimit,
     _challenge: RequireCreateChallenge,
     auth: RequireWriteAuth,
     store: &State<SharedPasteStore>,
+    telemetry: &State<SharedTelemetry>,
+    burst: &State<SharedBurstDefense>,
+    challenges: &State<SharedChallengeStore>,
+    claim_codes: &State<SharedClaimCodeStore>,
     features: &State<FeaturePolicy>,
     body: Json<CreatePasteRequest>,
     onion: OnionAccess,
-) -> Result<String, (Status, String)> {
+    client: ClientKey,
+    challenge_header: ChallengeHeader,
+    metric_source: ClientMetricSource,
+) -> Result<String, PlainErrorWithRetry> {
+    if let Err((retry_after, _)) = check_adaptive_burst(
+        burst.inner(),
+        challenges.inner(),
+        store.inner(),
+        telemetry.inner(),
+        &auth.0,
+        &client.0,
+        challenge_header.0.as_deref(),
+        metric_source.0,
+    )
+    .await
+    {
+        return Err(PlainErrorWithRetry {
+            status: Status::TooManyRequests,
+            body: "Too many rapid requests. Slow down and retry.".to_string(),
+            retry_after: Some(rocket::http::Header::new(
+                "Retry-After",
+                retry_after.to_string(),
+            )),
+        });
+    }
     let mut body = body.into_inner();
     body.owner_pubkey_hash = authenticated_owner(&auth);
-    let created = create_paste_internal(store.inner(), body, &onion, features.inner()).await?;
+    let created = create_paste_internal(
+        store.inner(),
+        Some(claim_codes.inner()),
+        body,
+        &onion,
+        features.inner(),
+    )
+    .await
+    .map_err(PlainErrorWithRetry::from)?;
+    record_metric_event(
+        store.inner(),
+        telemetry.inner(),
+        MetricEventKind::Create,
+        metric_source.0,
+    )
+    .await;
     // Preserve the legacy server-rendered route for non-API clients. The JSON
     // API returns the React share route (`/p/{id}`).
     Ok(format!("/{}", created.id))
@@ -1854,22 +2313,65 @@ async fn create(
     )
 )]
 #[post("/api/pastes", data = "<body>")]
+#[allow(clippy::too_many_arguments)] // Rocket request guards are handler parameters.
 async fn create_api(
     _rate: CreateRateLimit,
     _challenge: RequireCreateChallenge,
     auth: RequireWriteAuth,
     store: &State<SharedPasteStore>,
+    telemetry: &State<SharedTelemetry>,
+    burst: &State<SharedBurstDefense>,
+    challenges: &State<SharedChallengeStore>,
+    claim_codes: &State<SharedClaimCodeStore>,
     features: &State<FeaturePolicy>,
     body: Result<Json<CreatePasteRequest>, rocket::serde::json::Error<'_>>,
     onion: OnionAccess,
-) -> Result<Json<CreatePasteResponse>, (Status, Json<ApiError>)> {
+    client: ClientKey,
+    challenge_header: ChallengeHeader,
+    metric_source: ClientMetricSource,
+) -> Result<Json<CreatePasteResponse>, ApiErrorWithRetry> {
+    if let Err((retry_after, challenge_required)) = check_adaptive_burst(
+        burst.inner(),
+        challenges.inner(),
+        store.inner(),
+        telemetry.inner(),
+        &auth.0,
+        &client.0,
+        challenge_header.0.as_deref(),
+        metric_source.0,
+    )
+    .await
+    {
+        return Err(ApiErrorWithRetry {
+            status: Status::TooManyRequests,
+            body: Json(serde_json::json!({
+                "code": "burst_throttled",
+                "message": "Too many rapid requests. Slow down and retry.",
+                "retryAfterSeconds": retry_after,
+                "challengeRequired": challenge_required,
+            })),
+            retry_after: Some(rocket::http::Header::new(
+                "Retry-After",
+                retry_after.to_string(),
+            )),
+        });
+    }
+
     let body = match body {
         Ok(json) => json,
         Err(_) => {
+            record_metric_event(
+                store.inner(),
+                telemetry.inner(),
+                MetricEventKind::DeniedRequest,
+                metric_source.0,
+            )
+            .await;
             return Err((
                 Status::BadRequest,
                 Json(ApiError::new("invalid_request", "Invalid JSON request")),
-            ));
+            )
+                .into());
         }
     };
 
@@ -1878,16 +2380,64 @@ async fn create_api(
     // claims are ignored for anonymous, static-token, and API-key principals.
     body.owner_pubkey_hash = authenticated_owner(&auth);
 
-    let created = create_paste_internal(store.inner(), body, &onion, features.inner())
-        .await
-        .map_err(|(s, msg)| to_api_err(s, msg))?;
+    let created = create_paste_internal(
+        store.inner(),
+        Some(claim_codes.inner()),
+        body,
+        &onion,
+        features.inner(),
+    )
+    .await
+    .map_err(|(s, msg)| ApiErrorWithRetry::from(to_api_err(s, msg)))?;
+    record_metric_event(
+        store.inner(),
+        telemetry.inner(),
+        MetricEventKind::Create,
+        metric_source.0,
+    )
+    .await;
     Ok(Json(created))
 }
 
 fn authenticated_owner(auth: &RequireWriteAuth) -> Option<String> {
     match &auth.0 {
         WritePrincipal::UserSession { pubkey_hash } => Some(pubkey_hash.clone()),
-        WritePrincipal::Anonymous | WritePrincipal::StaticToken | WritePrincipal::ApiKey(_) => None,
+        WritePrincipal::Anonymous
+        | WritePrincipal::StaticToken
+        | WritePrincipal::ApiKey(_)
+        | WritePrincipal::EphemeralToken(_) => None,
+    }
+}
+
+/// Request guard marking whether the browser explicitly requested HTML navigation
+/// and notifying `Cors` when a private route serves the bundled React SPA shell.
+struct BrowserHtmlNavigation {
+    wants_html: bool,
+    mark_spa: bool,
+}
+
+#[rocket::async_trait]
+impl<'r> FromRequest<'r> for BrowserHtmlNavigation {
+    type Error = ();
+
+    async fn from_request(req: &'r Request<'_>) -> Outcome<Self, Self::Error> {
+        let wants_html = req
+            .headers()
+            .get("Accept")
+            .any(|v| v.to_ascii_lowercase().contains("text/html"));
+        let has_legacy_params = req.headers().get_one("X-Paste-Key").is_some()
+            || req.uri().query().is_some_and(|q| {
+                q.segments()
+                    .any(|(k, _)| matches!(k, "key" | "code" | "attest" | "read"))
+            });
+        let mark_spa = wants_html && !has_legacy_params && has_spa_frontend();
+        if mark_spa {
+            req.local_cache(|| ServedSpaShell(true));
+        }
+        Outcome::Success(Self {
+            wants_html,
+            mark_spa,
+        })
     }
 }
 
@@ -1899,7 +2449,7 @@ fn authenticated_owner(auth: &RequireWriteAuth) -> Option<String> {
         ("X-Paste-Key" = Option<String>, Header, description = "Decryption key for encrypted pastes"),
     ),
     responses(
-        (status = 200, description = "Paste rendered as HTML", content_type = "text/html"),
+        (status = 200, description = "HTML view or non-consuming one-time prompt", content_type = "text/html"),
         (status = 401, description = "Key required"),
         (status = 403, description = "Forbidden"),
         (status = 404, description = "Paste not found"),
@@ -1911,6 +2461,7 @@ fn authenticated_owner(auth: &RequireWriteAuth) -> Option<String> {
 #[allow(clippy::too_many_arguments)] // Rocket request guards are handler parameters.
 async fn show_share(
     store: &State<SharedPasteStore>,
+    telemetry: &State<SharedTelemetry>,
     http: &State<WebhookClient>,
     features: &State<FeaturePolicy>,
     blocked: &State<BlockedPasteIds>,
@@ -1918,42 +2469,97 @@ async fn show_share(
     query: PasteViewQuery,
     key_header: PasteKeyHeader,
     onion: OnionAccess,
+    nav: BrowserHtmlNavigation,
     _rate: ReadRateLimit,
 ) -> Result<(Status, content::RawHtml<String>), Status> {
-    show_html_core(store, http, features, blocked, id, query, key_header, onion).await
+    if nav.wants_html && nav.mark_spa {
+        let status = if !is_valid_paste_id(&id)
+            || request_or_canonical_blocked(blocked, store, &id).await
+            || store.get_paste(&id).await.is_err()
+        {
+            Status::NotFound
+        } else {
+            Status::Ok
+        };
+        return Ok((status, content::RawHtml(resolve_index_html())));
+    }
+    show_html_core(
+        store,
+        telemetry,
+        http,
+        features,
+        blocked,
+        id,
+        query,
+        key_header,
+        onion,
+        ReadIntent::Preview,
+    )
+    .await
+}
+
+#[derive(rocket::FromForm)]
+struct ReadForm {
+    read: Option<String>,
+    key: Option<String>,
+    code: Option<String>,
+    attest: Option<String>,
+}
+
+impl ReadForm {
+    fn intent(&self) -> ReadIntent {
+        if self.read.as_deref() == Some("once") {
+            ReadIntent::Read
+        } else {
+            ReadIntent::Preview
+        }
+    }
+
+    fn query(self) -> PasteViewQuery {
+        PasteViewQuery {
+            key: self.key,
+            code: self.code,
+            attest: self.attest,
+        }
+    }
 }
 
 #[post("/p/<id>", data = "<form>")]
 #[allow(clippy::too_many_arguments)] // Rocket request guards are handler parameters.
 async fn show_share_post(
     store: &State<SharedPasteStore>,
+    telemetry: &State<SharedTelemetry>,
     http: &State<WebhookClient>,
     features: &State<FeaturePolicy>,
     blocked: &State<BlockedPasteIds>,
     id: String,
-    form: Form<PasteViewQuery>,
+    form: Form<ReadForm>,
     key_header: PasteKeyHeader,
     onion: OnionAccess,
     _rate: ReadRateLimit,
 ) -> Result<(Status, content::RawHtml<String>), Status> {
+    let intent = form.intent();
     show_html_core(
         store,
+        telemetry,
         http,
         features,
         blocked,
         id,
-        form.into_inner(),
+        form.into_inner().query(),
         key_header,
         onion,
+        intent,
     )
     .await
 }
 
 /// Legacy server-rendered path retained for existing links and CLI clients.
-#[get("/<id>?<query..>")]
+#[get("/<id>?<query..>", rank = 50)]
 #[allow(clippy::too_many_arguments)] // Rocket request guards are handler parameters.
 async fn show(
     store: &State<SharedPasteStore>,
+    telemetry: &State<SharedTelemetry>,
     http: &State<WebhookClient>,
     features: &State<FeaturePolicy>,
     blocked: &State<BlockedPasteIds>,
@@ -1963,31 +2569,47 @@ async fn show(
     onion: OnionAccess,
     _rate: ReadRateLimit,
 ) -> Result<(Status, content::RawHtml<String>), Status> {
-    show_html_core(store, http, features, blocked, id, query, key_header, onion).await
+    show_html_core(
+        store,
+        telemetry,
+        http,
+        features,
+        blocked,
+        id,
+        query,
+        key_header,
+        onion,
+        ReadIntent::Preview,
+    )
+    .await
 }
 
 #[post("/<id>", data = "<form>")]
 #[allow(clippy::too_many_arguments)] // Rocket request guards are handler parameters.
 async fn show_post(
     store: &State<SharedPasteStore>,
+    telemetry: &State<SharedTelemetry>,
     http: &State<WebhookClient>,
     features: &State<FeaturePolicy>,
     blocked: &State<BlockedPasteIds>,
     id: String,
-    form: Form<PasteViewQuery>,
+    form: Form<ReadForm>,
     key_header: PasteKeyHeader,
     onion: OnionAccess,
     _rate: ReadRateLimit,
 ) -> Result<(Status, content::RawHtml<String>), Status> {
+    let intent = form.intent();
     show_html_core(
         store,
+        telemetry,
         http,
         features,
         blocked,
         id,
-        form.into_inner(),
+        form.into_inner().query(),
         key_header,
         onion,
+        intent,
     )
     .await
 }
@@ -1995,6 +2617,7 @@ async fn show_post(
 #[allow(clippy::too_many_arguments)] // Shared policy core keeps both HTML routes identical.
 async fn show_html_core(
     store: &State<SharedPasteStore>,
+    telemetry: &State<SharedTelemetry>,
     http: &State<WebhookClient>,
     features: &State<FeaturePolicy>,
     blocked: &State<BlockedPasteIds>,
@@ -2002,6 +2625,7 @@ async fn show_html_core(
     query: PasteViewQuery,
     key_header: PasteKeyHeader,
     onion: OnionAccess,
+    intent: ReadIntent,
 ) -> Result<(Status, content::RawHtml<String>), Status> {
     if request_or_canonical_blocked(blocked, store, &id).await {
         return Err(Status::NotFound);
@@ -2039,6 +2663,18 @@ async fn show_html_core(
                 }
             }
 
+            if paste.metadata.is_zero_knowledge && key.is_some() {
+                return Err(Status::BadRequest);
+            }
+
+            if paste.burn_after_reading && matches!(intent, ReadIntent::Preview) {
+                let encrypted = !matches!(paste.content, StoredContent::Plain { .. });
+                return Ok(html_page(
+                    Status::Ok,
+                    super::render::render_once(&id, encrypted, false),
+                ));
+            }
+
             match decrypt_content(&paste.content, key.as_deref()) {
                 Ok(text) => {
                     let webhook_config = features
@@ -2048,8 +2684,15 @@ async fn show_html_core(
                     let mut events_to_fire = Vec::new();
 
                     if paste.burn_after_reading {
-                        match store.delete_paste(&id).await {
-                            Ok(true) => {
+                        match store.consume_paste(&id).await {
+                            Ok(Some(_)) => {
+                                record_metric_event(
+                                    store.inner(),
+                                    telemetry.inner(),
+                                    MetricEventKind::BurnRead,
+                                    MetricSource::Web,
+                                )
+                                .await;
                                 if let Some(config) = webhook_config.clone() {
                                     events_to_fire.push((config.clone(), WebhookEvent::Viewed));
                                 }
@@ -2057,12 +2700,29 @@ async fn show_html_core(
                                     events_to_fire.push((config, WebhookEvent::Consumed));
                                 }
                             }
-                            Ok(false) => return Err(Status::NotFound),
+                            Ok(None) => {
+                                record_metric_event(
+                                    store.inner(),
+                                    telemetry.inner(),
+                                    MetricEventKind::DeniedRequest,
+                                    MetricSource::Web,
+                                )
+                                .await;
+                                return Err(Status::NotFound);
+                            }
                             Err(_) => {
                                 rocket::error!("burn_delete_failed");
                                 return Err(Status::ServiceUnavailable);
                             }
                         }
+                    } else {
+                        record_metric_event(
+                            store.inner(),
+                            telemetry.inner(),
+                            MetricEventKind::Read,
+                            MetricSource::Web,
+                        )
+                        .await;
                     }
 
                     for (config, event) in events_to_fire {
@@ -2100,6 +2760,18 @@ async fn show_html_core(
                         render_paste_view(&id, &view, &text, None),
                     ))
                 }
+                Err(error) if paste.burn_after_reading => {
+                    let invalid = matches!(error, DecryptError::InvalidKey);
+                    let status = if invalid {
+                        Status::Forbidden
+                    } else {
+                        Status::Unauthorized
+                    };
+                    Ok(html_page(
+                        status,
+                        super::render::render_once(&id, true, invalid),
+                    ))
+                }
                 Err(DecryptError::MissingKey) => Ok(html_page(Status::Ok, render_key_prompt(&id))),
                 Err(DecryptError::InvalidKey) => Ok(html_page(Status::Ok, render_invalid_key(&id))),
             }
@@ -2113,6 +2785,7 @@ async fn show_html_core(
 #[allow(clippy::too_many_arguments)] // Rocket request guards are handler parameters.
 async fn show_raw(
     store: &State<SharedPasteStore>,
+    telemetry: &State<SharedTelemetry>,
     http: &State<WebhookClient>,
     features: &State<FeaturePolicy>,
     blocked: &State<BlockedPasteIds>,
@@ -2164,8 +2837,15 @@ async fn show_raw(
                             .allow_webhooks
                             .then(|| paste.metadata.webhook.clone())
                             .flatten();
-                        match store.delete_paste(&id).await {
-                            Ok(true) => {
+                        match store.consume_paste(&id).await {
+                            Ok(Some(_)) => {
+                                record_metric_event(
+                                    store.inner(),
+                                    telemetry.inner(),
+                                    MetricEventKind::BurnRead,
+                                    MetricSource::Cli,
+                                )
+                                .await;
                                 if let Some(config) = webhook_config.clone() {
                                     trigger_webhook(
                                         http.inner().0.clone(),
@@ -2185,12 +2865,29 @@ async fn show_raw(
                                     );
                                 }
                             }
-                            Ok(false) => return Err(Status::NotFound),
+                            Ok(None) => {
+                                record_metric_event(
+                                    store.inner(),
+                                    telemetry.inner(),
+                                    MetricEventKind::DeniedRequest,
+                                    MetricSource::Cli,
+                                )
+                                .await;
+                                return Err(Status::NotFound);
+                            }
                             Err(_) => {
                                 rocket::error!("burn_delete_failed");
                                 return Err(Status::ServiceUnavailable);
                             }
                         }
+                    } else {
+                        record_metric_event(
+                            store.inner(),
+                            telemetry.inner(),
+                            MetricEventKind::Read,
+                            MetricSource::Cli,
+                        )
+                        .await;
                     }
 
                     Ok(content::RawText(text))
@@ -2312,6 +3009,190 @@ fn validate_encryption_request(
     Ok(())
 }
 
+const ZK_MIN_PBKDF2_ITERATIONS: u64 = 100_000;
+const ZK_MAX_PBKDF2_ITERATIONS: u64 = 2_000_000;
+
+/// Validate that a zero-knowledge paste body is a well-formed versioned opaque
+/// AES-256-GCM ciphertext envelope containing no plaintext keys or unknown fields.
+fn validate_zero_knowledge_envelope(raw: &str) -> Result<(), (Status, String)> {
+    let parsed: serde_json::Value = serde_json::from_str(raw).map_err(|_| {
+        (
+            Status::BadRequest,
+            "Zero-knowledge paste content must be a valid encrypted JSON envelope".to_string(),
+        )
+    })?;
+    let obj = parsed.as_object().ok_or_else(|| {
+        (
+            Status::BadRequest,
+            "Zero-knowledge envelope must be a JSON object".to_string(),
+        )
+    })?;
+
+    for field in obj.keys() {
+        if !matches!(
+            field.as_str(),
+            "v" | "alg" | "mode" | "iv" | "ct" | "kdf" | "iter" | "salt"
+        ) {
+            return Err((
+                Status::BadRequest,
+                "Zero-knowledge envelope contains unsupported fields".to_string(),
+            ));
+        }
+    }
+
+    if obj.get("v").and_then(|v| v.as_u64()) != Some(1) {
+        return Err((
+            Status::BadRequest,
+            "Unsupported zero-knowledge envelope version".to_string(),
+        ));
+    }
+    if obj.get("alg").and_then(|v| v.as_str()) != Some("AES-256-GCM") {
+        return Err((
+            Status::BadRequest,
+            "Unsupported zero-knowledge cipher algorithm".to_string(),
+        ));
+    }
+
+    let mode = obj.get("mode").and_then(|v| v.as_str()).ok_or_else(|| {
+        (
+            Status::BadRequest,
+            "Missing zero-knowledge envelope mode".to_string(),
+        )
+    })?;
+    if !matches!(mode, "fragment" | "fragment+passphrase") {
+        return Err((
+            Status::BadRequest,
+            "Unsupported zero-knowledge envelope mode".to_string(),
+        ));
+    }
+
+    let iv = obj
+        .get("iv")
+        .and_then(|v| v.as_str())
+        .and_then(|s| URL_SAFE_NO_PAD.decode(s).ok())
+        .ok_or_else(|| {
+            (
+                Status::BadRequest,
+                "Invalid zero-knowledge IV encoding".to_string(),
+            )
+        })?;
+    if iv.len() != 12 {
+        return Err((
+            Status::BadRequest,
+            "Zero-knowledge AES-256-GCM IV must be 12 bytes".to_string(),
+        ));
+    }
+
+    let ct = obj
+        .get("ct")
+        .and_then(|v| v.as_str())
+        .and_then(|s| URL_SAFE_NO_PAD.decode(s).ok())
+        .ok_or_else(|| {
+            (
+                Status::BadRequest,
+                "Invalid zero-knowledge ciphertext encoding".to_string(),
+            )
+        })?;
+    if ct.len() < 16 {
+        return Err((
+            Status::BadRequest,
+            "Zero-knowledge ciphertext is too short".to_string(),
+        ));
+    }
+
+    if mode == "fragment+passphrase" {
+        if obj.get("kdf").and_then(|v| v.as_str()) != Some("PBKDF2-SHA256") {
+            return Err((
+                Status::BadRequest,
+                "Unsupported zero-knowledge KDF".to_string(),
+            ));
+        }
+        let iter = obj.get("iter").and_then(|v| v.as_u64()).ok_or_else(|| {
+            (
+                Status::BadRequest,
+                "Missing zero-knowledge KDF iterations".to_string(),
+            )
+        })?;
+        if !(ZK_MIN_PBKDF2_ITERATIONS..=ZK_MAX_PBKDF2_ITERATIONS).contains(&iter) {
+            return Err((
+                Status::BadRequest,
+                "Zero-knowledge KDF iterations out of allowed range".to_string(),
+            ));
+        }
+        let salt = obj
+            .get("salt")
+            .and_then(|v| v.as_str())
+            .and_then(|s| URL_SAFE_NO_PAD.decode(s).ok())
+            .ok_or_else(|| {
+                (
+                    Status::BadRequest,
+                    "Invalid zero-knowledge KDF salt".to_string(),
+                )
+            })?;
+        if salt.len() != 16 {
+            return Err((
+                Status::BadRequest,
+                "Zero-knowledge KDF salt must be 16 bytes".to_string(),
+            ));
+        }
+    } else if obj.contains_key("kdf") || obj.contains_key("iter") || obj.contains_key("salt") {
+        return Err((
+            Status::BadRequest,
+            "Unexpected KDF parameters for fragment-only zero-knowledge envelope".to_string(),
+        ));
+    }
+
+    Ok(())
+}
+
+/// Generate a 256-bit OS-CSPRNG revocation secret and its SHA-256 hex digest.
+/// Only the digest is persisted alongside the paste; the raw token is returned once.
+fn generate_revoke_token() -> Result<(String, String), (Status, String)> {
+    let mut raw = [0u8; 32];
+    SysRng.try_fill_bytes(&mut raw).map_err(|_| {
+        (
+            Status::InternalServerError,
+            "Failed to generate revocation token".to_string(),
+        )
+    })?;
+    let token = URL_SAFE_NO_PAD.encode(raw);
+    let digest = hex::encode(Sha256::digest(token.as_bytes()));
+    Ok((token, digest))
+}
+
+/// Constant-time SHA-256 verification of the sender revocation token.
+fn verify_revoke_token(paste: &StoredPaste, token: &str) -> Result<(), (Status, Json<ApiError>)> {
+    let expected_hex = paste.metadata.revoke_token_hash.as_deref().ok_or_else(|| {
+        (
+            Status::Forbidden,
+            Json(ApiError::new(
+                "invalid_revoke_token",
+                "Invalid revocation token",
+            )),
+        )
+    })?;
+    let actual: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+    let mut expected_bytes = [0u8; 32];
+    let decoded = hex::decode(expected_hex).ok();
+    let valid_len = decoded.as_ref().is_some_and(|bytes| bytes.len() == 32);
+    if let Some(bytes) = decoded.as_deref() {
+        if bytes.len() == 32 {
+            expected_bytes.copy_from_slice(bytes);
+        }
+    }
+    if valid_len && bool::from(actual.ct_eq(&expected_bytes)) {
+        Ok(())
+    } else {
+        Err((
+            Status::Forbidden,
+            Json(ApiError::new(
+                "invalid_revoke_token",
+                "Invalid revocation token",
+            )),
+        ))
+    }
+}
+
 async fn resolve_content(
     text: String,
     encryption: Option<&super::models::EncryptionRequest>,
@@ -2388,19 +3269,65 @@ fn expiration_from_retention(
 
 async fn create_paste_internal(
     store: &SharedPasteStore,
+    claim_codes: Option<&SharedClaimCodeStore>,
     mut body: CreatePasteRequest,
     _onion: &OnionAccess,
     features: &FeaturePolicy,
 ) -> Result<CreatePasteResponse, (Status, String)> {
-    // Validate content
-    if body.content.trim().is_empty() {
-        return Err((Status::BadRequest, "Content cannot be empty".into()));
-    }
-    if body.content.len() > max_paste_size() {
-        return Err((
-            Status::PayloadTooLarge,
-            "Content exceeds maximum paste size".into(),
-        ));
+    // Validate optional typed bundle files or semantic content_type before
+    // any cryptographic work or persistence.
+    let (canonical_content_type, content_text) = if let Some(files) = body.files.take() {
+        if !body.content.trim().is_empty() {
+            return Err((
+                Status::BadRequest,
+                "Provide either files or content, not both".into(),
+            ));
+        }
+        if let Some(ref raw_ct) = body.content_type {
+            let ct = validate_content_type(raw_ct).map_err(|m| (Status::BadRequest, m.into()))?;
+            if ct != CONTENT_TYPE_BUNDLE {
+                return Err((
+                    Status::BadRequest,
+                    "files requires content_type application/vnd.copypaste.bundle+json".into(),
+                ));
+            }
+        }
+        let bundle = TypedBundle { files };
+        let canonical = validate_typed_bundle(&bundle, max_paste_size())
+            .map_err(|m| (Status::BadRequest, m.into()))?;
+        (Some(CONTENT_TYPE_BUNDLE.to_owned()), canonical)
+    } else {
+        if body.content.trim().is_empty() {
+            return Err((Status::BadRequest, "Content cannot be empty".into()));
+        }
+        if body.content.len() > max_paste_size() {
+            return Err((
+                Status::PayloadTooLarge,
+                "Content exceeds maximum paste size".into(),
+            ));
+        }
+        let raw_content = std::mem::take(&mut body.content);
+        if let Some(ref raw_ct) = body.content_type {
+            let ct = validate_content_type(raw_ct).map_err(|m| (Status::BadRequest, m.into()))?;
+            let validated = validate_typed_payload(ct, &raw_content, max_paste_size())
+                .map_err(|m| (Status::BadRequest, m.into()))?;
+            (Some(ct.to_owned()), validated)
+        } else {
+            (None, raw_content)
+        }
+    };
+
+    if body.claim_code {
+        if let Some(ttl) = body.claim_code_ttl_seconds {
+            if !(super::claim_codes::MIN_CLAIM_TTL_SECS..=super::claim_codes::MAX_CLAIM_TTL_SECS)
+                .contains(&ttl)
+            {
+                return Err((
+                    Status::BadRequest,
+                    "claim_code_ttl_seconds must be between 60 and 3600".into(),
+                ));
+            }
+        }
     }
 
     if body.webhook.is_some() && !features.allow_webhooks {
@@ -2453,13 +3380,32 @@ async fn create_paste_internal(
         .map(persistence_locator_from_request)
         .transpose()?;
 
-    // Resolve content (handle encryption). Move the content buffer out of the
-    // request so the plain-text path avoids cloning up to 10 MiB.
-    let content_text = std::mem::take(&mut body.content);
-    let content = resolve_content(content_text, body.encryption.as_ref()).await?;
+    if body.zero_knowledge {
+        if body
+            .encryption
+            .as_ref()
+            .is_some_and(|enc| enc.algorithm != EncryptionAlgorithm::None)
+        {
+            return Err((
+                Status::BadRequest,
+                "Zero-knowledge pastes cannot also use server-side encryption".into(),
+            ));
+        }
+        validate_zero_knowledge_envelope(&content_text)?;
+    }
+
+    // Resolve content (handle encryption).
+    let content = if body.zero_knowledge {
+        StoredContent::Plain { text: content_text }
+    } else {
+        resolve_content(content_text, body.encryption.as_ref()).await?
+    };
 
     // Build metadata
-    let mut metadata = PasteMetadata::default();
+    let mut metadata = PasteMetadata {
+        is_zero_knowledge: body.zero_knowledge,
+        ..Default::default()
+    };
 
     // Handle attestation
     if let Some(attestation_req) = &body.attestation {
@@ -2561,6 +3507,7 @@ async fn create_paste_internal(
     metadata.tor_access_only = body.tor_access_only;
     metadata.owner_pubkey_hash = body.owner_pubkey_hash;
     metadata.workspace = body.workspace;
+    metadata.content_type = canonical_content_type.clone();
 
     // Calculate expiration, honouring the bridged retention config knobs:
     // apply the configured default when the request omits retention, and
@@ -2590,10 +3537,22 @@ async fn create_paste_internal(
         (false, None, None)
     };
 
+    // Generate high-entropy sender revocation receipt (store only SHA-256 digest).
+    let (revoke_token, revoke_token_hash) = generate_revoke_token()?;
+    metadata.revoke_token_hash = Some(revoke_token_hash);
+
+    // Zero-knowledge pastes force generic format metadata on the server so
+    // language/content type is never exposed outside the encrypted payload.
+    let stored_format = if body.zero_knowledge {
+        PasteFormat::PlainText
+    } else {
+        body.format.unwrap_or(PasteFormat::PlainText)
+    };
+
     // Create the paste
     let paste = StoredPaste {
         content,
-        format: body.format.unwrap_or(PasteFormat::PlainText),
+        format: stored_format,
         created_at,
         expires_at,
         burn_after_reading: body.burn_after_reading,
@@ -2626,6 +3585,19 @@ async fn create_paste_internal(
         None
     };
 
+    let (claim_code, claim_code_expires_at) = if body.claim_code {
+        if let Some(claim_store) = claim_codes {
+            let minted = claim_store
+                .mint(&id, body.claim_code_ttl_seconds, expires_at)
+                .map_err(|msg| (Status::BadRequest, msg.to_string()))?;
+            (Some(minted.code), Some(minted.expires_at))
+        } else {
+            (None, None)
+        }
+    } else {
+        (None, None)
+    };
+
     Ok(CreatePasteResponse {
         id: id.clone(),
         path: path.clone(),
@@ -2633,24 +3605,177 @@ async fn create_paste_internal(
         short_url,
         token: plaintext_token,
         is_live,
+        revoke_token: Some(revoke_token),
+        zero_knowledge: body.zero_knowledge,
+        claim_code,
+        claim_code_expires_at,
+        content_type: canonical_content_type,
     })
 }
 
-#[post("/api/pastes/<id>/alias")]
-async fn create_alias_api(
+#[utoipa::path(
+    delete,
+    path = "/api/pastes/{id}",
+    params(
+        ("id" = String, Path, description = "Paste identifier"),
+        ("X-Revoke-Token" = String, Header, description = "One-time revocation secret issued when the paste was created"),
+    ),
+    responses(
+        (status = 200, description = "Paste permanently revoked", body = RevokePasteResponse),
+        (status = 403, description = "Missing or invalid revocation token", body = ApiError),
+        (status = 404, description = "Paste not found, already revoked, or expired", body = ApiError),
+        (status = 429, description = "Rate limit exceeded"),
+        (status = 503, description = "Deletion could not be confirmed", body = ApiError),
+    )
+)]
+#[delete("/api/pastes/<id>")]
+async fn revoke_paste_api(
     _rate: CreateRateLimit,
-    _auth: RequireWriteAuth,
     store: &State<SharedPasteStore>,
+    telemetry: &State<SharedTelemetry>,
     blocked: &State<BlockedPasteIds>,
-    id: &str,
-) -> Result<Json<CreatePasteResponse>, (Status, Json<ApiError>)> {
-    if !is_valid_paste_id(id) || request_or_canonical_blocked(blocked, store, id).await {
+    id: String,
+    token_header: RevokeTokenHeader,
+    metric_source: ClientMetricSource,
+) -> Result<Json<RevokePasteResponse>, (Status, Json<ApiError>)> {
+    revoke_paste_core(store, telemetry, blocked, id, token_header, metric_source.0).await
+}
+
+#[post("/api/pastes/<id>/revoke")]
+async fn revoke_paste_post_api(
+    _rate: CreateRateLimit,
+    store: &State<SharedPasteStore>,
+    telemetry: &State<SharedTelemetry>,
+    blocked: &State<BlockedPasteIds>,
+    id: String,
+    token_header: RevokeTokenHeader,
+    metric_source: ClientMetricSource,
+) -> Result<Json<RevokePasteResponse>, (Status, Json<ApiError>)> {
+    revoke_paste_core(store, telemetry, blocked, id, token_header, metric_source.0).await
+}
+
+async fn revoke_paste_core(
+    store: &State<SharedPasteStore>,
+    telemetry: &State<SharedTelemetry>,
+    blocked: &State<BlockedPasteIds>,
+    id: String,
+    token_header: RevokeTokenHeader,
+    source: MetricSource,
+) -> Result<Json<RevokePasteResponse>, (Status, Json<ApiError>)> {
+    let Some(token) = token_header
+        .0
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        record_metric_event(
+            store.inner(),
+            telemetry.inner(),
+            MetricEventKind::DeniedRequest,
+            source,
+        )
+        .await;
+        return Err((
+            Status::Forbidden,
+            Json(ApiError::new(
+                "revoke_token_required",
+                "Revocation token required (X-Revoke-Token)",
+            )),
+        ));
+    };
+
+    if !is_valid_paste_id(&id) || request_or_canonical_blocked(blocked, store, &id).await {
         return Err(public_paste_absence());
     }
-    match store.get_paste(id).await {
-        Ok(_) => {}
-        Err(_) => return Err(public_paste_absence()),
+
+    let paste = match store.get_paste(&id).await {
+        Ok(paste) => paste,
+        Err(PasteError::NotFound(_) | PasteError::Expired(_)) => {
+            return Err(public_paste_absence());
+        }
+        Err(PasteError::Persistence(_)) => {
+            return Err(to_api_err(
+                Status::ServiceUnavailable,
+                "Paste storage is temporarily unavailable".to_string(),
+            ));
+        }
+    };
+
+    if let Err(err) = verify_revoke_token(&paste, token) {
+        record_metric_event(
+            store.inner(),
+            telemetry.inner(),
+            MetricEventKind::DeniedRequest,
+            source,
+        )
+        .await;
+        return Err(err);
     }
+
+    match store.revoke_paste(&id, token).await {
+        Ok(true) => {
+            telemetry.notify_change();
+            Ok(Json(RevokePasteResponse { id, revoked: true }))
+        }
+        Ok(false) => Err(public_paste_absence()),
+        Err(_) => Err((
+            Status::ServiceUnavailable,
+            Json(ApiError::new(
+                "delete_failed",
+                "Revocation could not be confirmed; try again later",
+            )),
+        )),
+    }
+}
+
+#[post("/api/pastes/<id>/alias")]
+#[allow(clippy::too_many_arguments)]
+async fn create_alias_api(
+    _rate: CreateRateLimit,
+    auth: RequireWriteAuth,
+    store: &State<SharedPasteStore>,
+    telemetry: &State<SharedTelemetry>,
+    burst: &State<SharedBurstDefense>,
+    challenges: &State<SharedChallengeStore>,
+    blocked: &State<BlockedPasteIds>,
+    client: ClientKey,
+    challenge_header: ChallengeHeader,
+    metric_source: ClientMetricSource,
+    id: &str,
+) -> Result<Json<CreatePasteResponse>, ApiErrorWithRetry> {
+    if let Err((retry_after, challenge_required)) = check_adaptive_burst(
+        burst.inner(),
+        challenges.inner(),
+        store.inner(),
+        telemetry.inner(),
+        &auth.0,
+        &client.0,
+        challenge_header.0.as_deref(),
+        metric_source.0,
+    )
+    .await
+    {
+        return Err(ApiErrorWithRetry {
+            status: Status::TooManyRequests,
+            body: Json(serde_json::json!({
+                "code": "burst_throttled",
+                "message": "Too many rapid requests. Slow down and retry.",
+                "retryAfterSeconds": retry_after,
+                "challengeRequired": challenge_required,
+            })),
+            retry_after: Some(rocket::http::Header::new(
+                "Retry-After",
+                retry_after.to_string(),
+            )),
+        });
+    }
+    if !is_valid_paste_id(id) || request_or_canonical_blocked(blocked, store, id).await {
+        return Err(public_paste_absence().into());
+    }
+    let paste = match store.get_paste(id).await {
+        Ok(paste) => paste,
+        Err(_) => return Err(public_paste_absence().into()),
+    };
     let related = store.resolve_related_ids(id).await;
     let root = related.first().cloned().unwrap_or_else(|| id.to_string());
     let alias = store.add_alias(&root).await.map_err(|err| {
@@ -2666,7 +3791,7 @@ async fn create_alias_api(
                 "Paste storage is temporarily unavailable",
             ),
         };
-        (status, Json(ApiError::new(code, message)))
+        ApiErrorWithRetry::from((status, Json(ApiError::new(code, message))))
     })?;
     let path = format!("/p/{alias}");
     Ok(Json(CreatePasteResponse {
@@ -2676,6 +3801,11 @@ async fn create_alias_api(
         short_url: Some(path),
         token: None,
         is_live: false,
+        revoke_token: None,
+        zero_knowledge: paste.metadata.is_zero_knowledge,
+        claim_code: None,
+        claim_code_expires_at: None,
+        content_type: paste.metadata.content_type,
     }))
 }
 
@@ -3182,17 +4312,46 @@ async fn admin_delete_paste_api(
 
 #[get("/")]
 async fn index() -> content::RawHtml<String> {
-    content::RawHtml(include_str!("../../static/index.html").to_string())
+    content::RawHtml(resolve_index_html())
+}
+
+// Keep direct self-host navigation out of the legacy /<id> reader.
+#[get("/stats")]
+async fn stats_page() -> content::RawHtml<String> {
+    index().await
 }
 
 #[get("/about")]
 async fn about() -> content::RawHtml<String> {
-    content::RawHtml(include_str!("../../static/index.html").to_string())
+    content::RawHtml(resolve_index_html())
+}
+
+#[get("/assets/<path..>")]
+async fn embedded_assets(path: PathBuf) -> Option<EmbeddedAsset> {
+    let rel = format!("assets/{}", path.to_string_lossy());
+    resolve_asset(&rel)
+}
+
+#[get("/<asset>", rank = 40)]
+async fn embedded_root_asset(asset: EmbeddedRootAsset) -> EmbeddedAsset {
+    asset.0
+}
+
+#[get("/static/view.css", rank = 20)]
+async fn static_view_css() -> EmbeddedAsset {
+    embedded_view_css()
+}
+
+#[post("/share-target")]
+async fn share_target_fallback() -> rocket::response::Redirect {
+    // Fallback for browsers without service-worker interception: redirect to
+    // the composer without putting any shared payload into the URL.
+    rocket::response::Redirect::to("/")
 }
 
 #[get("/<_path..>", rank = 100)]
 async fn spa_fallback(_path: PathBuf) -> content::RawHtml<String> {
-    content::RawHtml(include_str!("../../static/index.html").to_string())
+    content::RawHtml(resolve_index_html())
 }
 
 #[cfg(test)]
@@ -3520,6 +4679,16 @@ mod tests {
 
         let view = client.get(&id).dispatch();
         assert_eq!(view.status(), Status::Ok);
+
+        let html = view.into_string().unwrap();
+        assert!(html.contains("Read once"));
+        assert!(!html.contains("payload"));
+        let opened = client
+            .post(&id)
+            .header(ContentType::Form)
+            .body("read=once")
+            .dispatch();
+        assert!(opened.into_string().unwrap().contains("payload"));
 
         let second = client.get(&id).dispatch();
         assert_eq!(second.status(), Status::NotFound);
@@ -3855,6 +5024,18 @@ mod tests {
                 .expect("guarded content")
                 .contains("same guarded content"));
         }
+    }
+
+    #[test]
+    fn stats_navigation_serves_only_the_private_app_shell() {
+        let client = Client::tracked(build_rocket(Arc::new(MemoryPasteStore::new()))).unwrap();
+        let page = client.get("/stats").dispatch();
+        assert_eq!(page.status(), Status::Ok);
+        assert_eq!(
+            page.headers().get_one("Cache-Control"),
+            Some("private, no-store")
+        );
+        assert_eq!(page.into_string(), client.get("/").dispatch().into_string());
     }
 
     #[test]

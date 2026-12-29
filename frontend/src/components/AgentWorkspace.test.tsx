@@ -151,5 +151,28 @@ it("prepares a draft and copies only the selected client example", async () => {
   fireEvent.click(button("Copy example"));
   expect(await screen.findByRole("alert")).toHaveTextContent("Copy failed");
   expect(writeText.mock.calls[2][0]).toContain(location.origin + "/api/pastes");
+  fireEvent.click(screen.getByRole("tab", { name: "ZK Stdio" }));
+  fireEvent.click(button("Copy example"));
+  await screen.findByText("Copied");
+  expect(JSON.parse(writeText.mock.calls[3][0]).mcpServers.copypaste.command).toBe(
+    "copypaste",
+  );
   expect(request).not.toHaveBeenCalled();
+});
+
+it("redeems a short claim code via POST /api/claim with optional key header", async () => {
+  request.mockResolvedValue(Response.json({ id, content: "claimed body" }));
+  render(<AgentWorkspace onCompose={vi.fn()} />);
+  paste("cp-84k2-m9q7");
+  expect(screen.getByText(/CP-84K2-M9Q7/)).toBeVisible();
+  fireEvent.change(screen.getByLabelText("Optional encryption key"), {
+    target: { value: "my-secret-key" },
+  });
+  fireEvent.click(button("Read paste"));
+  expect(await screen.findByText("claimed body")).toBeVisible();
+  const [path, options] = request.mock.calls[0];
+  expect(path).toBe("/api/claim");
+  expect(options.method).toBe("POST");
+  expect(JSON.parse(options.body)).toEqual({ code: "CP-84K2-M9Q7" });
+  expect(options.headers["X-Paste-Key"]).toBe("my-secret-key");
 });

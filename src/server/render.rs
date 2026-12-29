@@ -16,6 +16,7 @@ pub fn layout(title: &str, body: String) -> String {
 <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex, nofollow, noarchive, nosnippet" />
     <title>{title}</title>
     <link rel="stylesheet" href="/static/view.css" />
 </head>
@@ -40,28 +41,32 @@ pub fn render_paste_view(
     text: &str,
     bundle_html: Option<String>,
 ) -> String {
-    let rendered_body = match paste.format {
-        PasteFormat::PlainText => format_plain(text),
-        PasteFormat::Markdown => format_markdown(text),
-        PasteFormat::Json => format_json(text),
-        PasteFormat::Code
-        | PasteFormat::Javascript
-        | PasteFormat::Typescript
-        | PasteFormat::Python
-        | PasteFormat::Rust
-        | PasteFormat::Go
-        | PasteFormat::Cpp
-        | PasteFormat::Kotlin
-        | PasteFormat::Java
-        | PasteFormat::Csharp
-        | PasteFormat::Php
-        | PasteFormat::Ruby
-        | PasteFormat::Bash
-        | PasteFormat::Yaml
-        | PasteFormat::Sql
-        | PasteFormat::Swift
-        | PasteFormat::Html
-        | PasteFormat::Css => format_code(text),
+    let rendered_body = if paste.metadata.is_zero_knowledge {
+        r#"<p class="burn-note">This paste is end-to-end encrypted in the browser. Open the full link (including its <code>#zk=</code> fragment) in the web app to decrypt it locally.</p>"#.to_string()
+    } else {
+        match paste.format {
+            PasteFormat::PlainText => format_plain(text),
+            PasteFormat::Markdown => format_markdown(text),
+            PasteFormat::Json => format_json(text),
+            PasteFormat::Code
+            | PasteFormat::Javascript
+            | PasteFormat::Typescript
+            | PasteFormat::Python
+            | PasteFormat::Rust
+            | PasteFormat::Go
+            | PasteFormat::Cpp
+            | PasteFormat::Kotlin
+            | PasteFormat::Java
+            | PasteFormat::Csharp
+            | PasteFormat::Php
+            | PasteFormat::Ruby
+            | PasteFormat::Bash
+            | PasteFormat::Yaml
+            | PasteFormat::Sql
+            | PasteFormat::Swift
+            | PasteFormat::Html
+            | PasteFormat::Css => format_code(text),
+        }
     };
 
     let created = format_timestamp(paste.created_at);
@@ -70,16 +75,20 @@ pub fn render_paste_view(
         .map(format_timestamp)
         .unwrap_or_else(|| "No expiry".to_string());
 
-    let encryption = match paste.content {
-        StoredContent::Plain { .. } => "None".to_string(),
-        StoredContent::Encrypted { ref algorithm, .. }
-        | StoredContent::Stego { ref algorithm, .. } => match algorithm {
-            EncryptionAlgorithm::None => "None".to_string(),
-            EncryptionAlgorithm::Aes256Gcm => "AES-256-GCM".to_string(),
-            EncryptionAlgorithm::ChaCha20Poly1305 => "ChaCha20-Poly1305".to_string(),
-            EncryptionAlgorithm::XChaCha20Poly1305 => "XChaCha20-Poly1305".to_string(),
-            EncryptionAlgorithm::KyberHybridAes256Gcm => "Kyber Hybrid AES-256-GCM".to_string(),
-        },
+    let encryption = if paste.metadata.is_zero_knowledge {
+        "Zero-knowledge (client-side AES-256-GCM)".to_string()
+    } else {
+        match paste.content {
+            StoredContent::Plain { .. } => "None".to_string(),
+            StoredContent::Encrypted { ref algorithm, .. }
+            | StoredContent::Stego { ref algorithm, .. } => match algorithm {
+                EncryptionAlgorithm::None => "None".to_string(),
+                EncryptionAlgorithm::Aes256Gcm => "AES-256-GCM".to_string(),
+                EncryptionAlgorithm::ChaCha20Poly1305 => "ChaCha20-Poly1305".to_string(),
+                EncryptionAlgorithm::XChaCha20Poly1305 => "XChaCha20-Poly1305".to_string(),
+                EncryptionAlgorithm::KyberHybridAes256Gcm => "Kyber Hybrid AES-256-GCM".to_string(),
+            },
+        }
     };
 
     let burn_status = if paste.burn_after_reading {
@@ -279,6 +288,35 @@ pub fn render_attestation_prompt(
     )
 }
 
+pub fn render_once(id: &str, encrypted: bool, invalid: bool) -> String {
+    let field = if encrypted {
+        r#"<label for="key">Encryption key</label>
+        <input type="password" id="key" name="key" autocomplete="off" required />"#
+    } else {
+        ""
+    };
+    let error = if invalid {
+        r#"<p role="alert">That key does not decrypt this paste.</p>"#
+    } else {
+        ""
+    };
+    layout(
+        "copypaste.fyi | Shared paste",
+        format!(
+            r#"<section class="notice">
+    <h2>One-time paste</h2>
+    <p id="warning">After you open this paste, the link stops working. Save what you need before leaving.</p>
+    <form method="post" action="/p/{}">
+        {field}
+        {error}
+        <button type="submit" name="read" value="once" aria-describedby="warning">Read once</button>
+    </form>
+</section>"#,
+            encode_safe(id)
+        ),
+    )
+}
+
 pub fn render_key_prompt(id: &str) -> String {
     layout(
         "copypaste.fyi | Encrypted paste",
@@ -451,6 +489,7 @@ mod tests {
             owner_pubkey_hash: Some("owner_hash".to_string()),
             access_count: 3,
             workspace: None,
+            ..Default::default()
         }
     }
 

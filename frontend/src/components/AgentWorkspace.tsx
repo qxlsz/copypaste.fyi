@@ -7,15 +7,21 @@ import {
   Terminal,
   TriangleAlert,
 } from "lucide-react";
-import { parseReceipt, readReceipt, type ReadResult } from "../lib/agentReader";
+import {
+  claimByCode,
+  normalizeClaimCode,
+  parseReceipt,
+  readReceipt,
+  type ReadResult,
+} from "../lib/agentReader";
 import "./AgentWorkspace.css";
 
-const protocols = ["MCP", "CLI", "HTTP"] as const;
+const protocols = ["MCP", "CLI", "HTTP", "ZK Stdio"] as const;
 
 function examples(host: string) {
   return {
     MCP: {
-      hint: "Add this to Cursor’s mcp.json to connect over Streamable HTTP.",
+      hint: "Add this to Cursor’s mcp.json to connect over Streamable HTTP (tools: create_paste, read_paste, claim_paste, channels).",
       file: ".cursor/mcp.json",
       code: JSON.stringify(
         { mcpServers: { copypaste: { url: host + "/mcp" } } },
@@ -32,15 +38,32 @@ function examples(host: string) {
   --agent --ttl 15m --burn`,
     },
     HTTP: {
-      hint: "Create an unencrypted sample with curl. Use public text only.",
+      hint: "Create an unencrypted sample with a short 10-minute claim code using curl. Use public text only.",
       file: "shell",
       code: `curl '${host}/api/pastes' \\
   -H 'Content-Type: application/json' \\
   --data '{
     "content": "Hello from HTTP",
     "format": "plain_text",
-    "retention_minutes": 15
+    "retention_minutes": 15,
+    "claim_code": true
   }'`,
+    },
+    "ZK Stdio": {
+      hint: "Run the local zero-knowledge MCP stdio bridge so #zk= AES-256-GCM keys never leave your machine.",
+      file: "mcp-stdio.json",
+      code: JSON.stringify(
+        {
+          mcpServers: {
+            copypaste: {
+              command: "copypaste",
+              args: ["mcp", "--host", host],
+            },
+          },
+        },
+        null,
+        2,
+      ),
     },
   };
 }
@@ -107,11 +130,12 @@ function Connect() {
             aria-controls="aw-example"
             onClick={() => select(i)}
             onKeyDown={(event) => {
+              const count = protocols.length;
               const next = {
-                ArrowRight: (i + 1) % 3,
-                ArrowLeft: (i + 2) % 3,
+                ArrowRight: (i + 1) % count,
+                ArrowLeft: (i + count - 1) % count,
                 Home: 0,
-                End: 2,
+                End: count - 1,
               }[event.key];
               if (typeof next !== "number") return;
               event.preventDefault();
@@ -147,8 +171,11 @@ function Connect() {
 
 function Reader() {
   const receipt = useRef<ReturnType<typeof parseReceipt>>(null);
+  const claimCodeRef = useRef<string | null>(null);
   const request = useRef<AbortController | null>(null);
   const [summary, setSummary] = useState("");
+  const [isClaimMode, setIsClaimMode] = useState(false);
+  const [claimKey, setClaimKey] = useState("");
   const [pending, setPending] = useState(false);
   const [result, setResult] = useState<ReadResult>();
   const field = useRef<HTMLTextAreaElement>(null);
@@ -156,7 +183,10 @@ function Reader() {
   const reset = useCallback(() => {
     request.current?.abort();
     receipt.current = null;
+    claimCodeRef.current = null;
     setSummary("");
+    setIsClaimMode(false);
+    setClaimKey("");
     setPending(false);
     setResult(undefined);
   }, []);
@@ -166,18 +196,31 @@ function Reader() {
       window.removeEventListener("pagehide", reset);
       request.current?.abort();
       receipt.current = null;
+      claimCodeRef.current = null;
     };
   }, [reset]);
 
   function preview(text: string) {
+    const code = normalizeClaimCode(text);
+    if (code) {
+      receipt.current = null;
+      claimCodeRef.current = code;
+      setIsClaimMode(true);
+      setResult(undefined);
+      setSummary("Claim code · " + code + " · single-use");
+      return;
+    }
     const parsed = parseReceipt(text);
     receipt.current = parsed;
+    claimCodeRef.current = null;
+    setIsClaimMode(false);
+    setClaimKey("");
     setResult(
       parsed
         ? undefined
         : {
             error:
-              "Invalid receipt. Paste the complete version 1 JSON from this site.",
+              "Invalid receipt. Paste the complete version 1 JSON or a CP-XXXX-XXXX claim code.",
           },
     );
     setSummary(
@@ -185,34 +228,38 @@ function Reader() {
     );
   }
   async function read() {
-    const current = receipt.current;
-    if (!current) return;
+    const currentReceipt = receipt.current;
+    const currentCode = claimCodeRef.current;
+    if (!currentReceipt && !currentCode) return;
     receipt.current = null;
+    claimCodeRef.current = null;
     const controller = new AbortController();
     request.current = controller;
     setPending(true);
-    const response = await readReceipt(current, controller.signal);
+    const response = currentCode
+      ? await claimByCode(currentCode, claimKey || undefined, controller.signal)
+      : await readReceipt(currentReceipt!, controller.signal);
     if (controller.signal.aborted) return;
     setPending(false);
     setResult(response);
   }
   return (
     <section aria-labelledby="aw-reader">
-      <h2 id="aw-reader">Read a receipt</h2>
+      <h2 id="aw-reader">Read a receipt or claim code</h2>
       <p>
-        Paste private JSON from this site’s composer or CLI. Validation stays in
-        this tab.
+        Paste private JSON or a short CP-XXXX-XXXX claim code from this site.
+        Validation stays in this tab.
       </p>
       <div className="aw-input">
         <textarea
           ref={field}
-          aria-label="Private receipt JSON"
+          aria-label="Private receipt JSON or claim code"
           rows={2}
           value=""
           autoComplete="off"
           autoCorrect="off"
           spellCheck={false}
-          placeholder="Paste receipt JSON here"
+          placeholder="Paste receipt JSON or CP-XXXX-XXXX code"
           disabled={!!summary}
           onPaste={(event) => {
             event.preventDefault();
@@ -223,9 +270,21 @@ function Reader() {
         />
         <strong role="status">{summary}</strong>
       </div>
+      {isClaimMode && !result && (
+        <div className="aw-key">
+          <input
+            type="password"
+            aria-label="Optional encryption key"
+            autoComplete="off"
+            placeholder="Optional encryption key (if encrypted)"
+            value={claimKey}
+            onChange={(event) => setClaimKey(event.currentTarget.value)}
+          />
+        </div>
+      )}
       <p id="aw-warning">
         <TriangleAlert size={17} />
-        Reading can consume a one-time paste.
+        Reading can consume a one-time paste or single-use claim code.
       </p>
       <div className="aw-actions">
         <button

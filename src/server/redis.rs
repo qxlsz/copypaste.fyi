@@ -40,6 +40,7 @@ enum RedisOperation {
     Save,
     Load,
     Delete,
+    Consume,
 }
 
 impl RedisOperation {
@@ -47,7 +48,9 @@ impl RedisOperation {
         match self {
             Self::Save => PersistenceError::Save(key.to_string(), message.into()),
             Self::Load => PersistenceError::Load(key.to_string(), message.into()),
-            Self::Delete => PersistenceError::Delete(key.to_string(), message.into()),
+            Self::Delete | Self::Consume => {
+                PersistenceError::Delete(key.to_string(), message.into())
+            }
         }
     }
 }
@@ -73,14 +76,15 @@ impl RedisPersistenceAdapter {
                 "UPSTASH_REDIS_REST_TOKEN must be a non-empty visible-ASCII token".to_string(),
             );
         }
-        if key_prefix.len() > MAX_KEY_PREFIX_BYTES
+        if key_prefix.is_empty()
+            || key_prefix.len() > MAX_KEY_PREFIX_BYTES
             || !key_prefix
                 .as_bytes()
                 .iter()
                 .all(|byte| byte.is_ascii_graphic())
         {
             return Err(format!(
-                "{KEY_PREFIX_ENV} must contain at most {MAX_KEY_PREFIX_BYTES} visible-ASCII bytes"
+                "{KEY_PREFIX_ENV} must be a non-empty visible-ASCII prefix of at most {MAX_KEY_PREFIX_BYTES} bytes"
             ));
         }
 
@@ -155,6 +159,15 @@ impl RedisPersistenceAdapter {
             .execute_command(vec![json!("DEL"), json!(key)], key, RedisOperation::Delete)
             .await?;
         Ok(())
+    }
+
+    async fn get_and_delete_value(&self, key: &str) -> Result<Option<String>, PersistenceError> {
+        self.execute_command(
+            vec![json!("GETDEL"), json!(key)],
+            key,
+            RedisOperation::Consume,
+        )
+        .await
     }
 }
 
@@ -275,6 +288,17 @@ impl PersistenceAdapter for RedisPersistenceAdapter {
     async fn delete(&self, id: &str) -> Result<(), PersistenceError> {
         let key = self.key(id);
         self.delete_key(&key).await
+    }
+
+    async fn consume(&self, id: &str) -> Result<Option<StoredPaste>, PersistenceError> {
+        let key = self.key(id);
+        if let Some(value) = self.get_and_delete_value(&key).await? {
+            let paste: StoredPaste = serde_json::from_str(&value)
+                .map_err(|error| PersistenceError::Load(id.to_string(), error.to_string()))?;
+            Ok(Some(paste))
+        } else {
+            Ok(None)
+        }
     }
 }
 
@@ -591,5 +615,64 @@ mod tests {
         ] {
             assert!(validate_base_url(invalid).is_err(), "accepted {invalid}");
         }
+    }
+
+    #[tokio::test]
+    async fn consume_uses_atomic_getdel_and_handles_hit_miss_and_errors() {
+        let server = MockServer::start();
+        let adapter = test_adapter(&server);
+        let key = adapter.key("burn-once");
+        let paste = sample_paste();
+        let serialized = serde_json::to_string(&paste).unwrap();
+
+        let expected_key = key.clone();
+        let body = serialized.clone();
+        let hit_mock = server.mock(move |when, then| {
+            when.method(POST)
+                .path("/")
+                .header("authorization", "Bearer token")
+                .json_body(json!(["GETDEL", expected_key]));
+            then.status(200).json_body(json!({"result": body}));
+        });
+
+        let consumed = adapter
+            .consume("burn-once")
+            .await
+            .expect("consume hit succeeds")
+            .expect("paste returned on first GETDEL");
+        assert_eq!(consumed.created_at, paste.created_at);
+        hit_mock.assert();
+
+        let miss_server = MockServer::start();
+        let miss_adapter = test_adapter(&miss_server);
+        let miss_key = miss_adapter.key("burn-loser");
+        let expected_miss = miss_key.clone();
+        let miss_mock = miss_server.mock(move |when, then| {
+            when.method(POST)
+                .path("/")
+                .header("authorization", "Bearer token")
+                .json_body(json!(["GETDEL", expected_miss]));
+            then.status(200).json_body(json!({"result": null}));
+        });
+
+        let none = miss_adapter
+            .consume("burn-loser")
+            .await
+            .expect("null GETDEL maps to Ok(None)");
+        assert!(none.is_none());
+        miss_mock.assert();
+
+        let err_server = MockServer::start();
+        let err_adapter = test_adapter(&err_server);
+        let err_mock = err_server.mock(|when, then| {
+            when.method(POST).path("/");
+            then.status(503);
+        });
+        let err = err_adapter
+            .consume("burn-outage")
+            .await
+            .expect_err("HTTP 503 must fail closed");
+        assert!(matches!(err, PersistenceError::Delete(_, _)));
+        err_mock.assert();
     }
 }

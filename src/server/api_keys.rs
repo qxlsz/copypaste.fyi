@@ -23,6 +23,9 @@ use subtle::ConstantTimeEq;
 
 use super::config::boolean_env;
 use super::sessions::SharedSessionStore;
+use super::tokens::{
+    AuthenticatedScopedToken, EphemeralTokenStore, SharedEphemeralTokenStore, TokenScope,
+};
 
 // ── Rate limiter ──────────────────────────────────────────────────────────────
 
@@ -239,6 +242,14 @@ impl StaticAuthTokens {
     pub fn with_session_writes(mut self, allowed: bool) -> Self {
         self.allow_session_writes = allowed;
         self
+    }
+
+    pub(crate) fn write_token_ref(&self) -> Option<&str> {
+        self.write_token.as_deref()
+    }
+
+    pub(crate) fn admin_token_ref(&self) -> Option<&str> {
+        self.admin_token.as_deref()
     }
 }
 
@@ -780,10 +791,26 @@ pub enum WritePrincipal {
     Anonymous,
     StaticToken,
     ApiKey(AuthenticatedKey),
+    EphemeralToken(AuthenticatedScopedToken),
     UserSession { pubkey_hash: String },
 }
 
 pub struct RequireWriteAuth(pub WritePrincipal);
+
+/// Authorization guard for dead-drop channel creation (`POST /api/channels`).
+/// Accepts anonymous callers on open hosts, static/API write credentials, or
+/// scoped ephemeral agent tokens carrying `TokenScope::Channel`.
+pub struct RequireChannelAuth(pub WritePrincipal);
+
+/// Authorization guard for MCP endpoints (`POST /mcp` and SSE `GET /mcp`).
+/// Accepts anonymous callers on open hosts, static/API write credentials, or
+/// any valid unexpired/unrevoked scoped ephemeral agent token (with per-tool
+/// scope enforced inside `mcp.rs`).
+pub struct RequireMcpAuth(pub WritePrincipal);
+
+/// Optional read guard that enforces `TokenScope::Read` if a `cpt_...`
+/// ephemeral bearer token is presented on public paste/claim read endpoints.
+pub struct OptionalScopedReadAuth;
 
 /// Separate admission guard for live-paste mutations.
 ///
@@ -832,9 +859,10 @@ impl<'r> FromRequest<'r> for OwnerBearerToken {
     }
 }
 
-async fn verify_service_write_credential(
+async fn verify_service_credential_for_scope(
     req: &Request<'_>,
     token: String,
+    required_ephemeral_scope: Option<TokenScope>,
 ) -> Result<WritePrincipal, Status> {
     let tokens = match req.guard::<&State<StaticAuthTokens>>().await {
         Outcome::Success(tokens) => tokens,
@@ -865,6 +893,35 @@ async fn verify_service_write_credential(
             limiter.clear_ip(&client_ip);
         }
         return Ok(WritePrincipal::StaticToken);
+    }
+
+    if EphemeralTokenStore::is_ephemeral_token(&token) {
+        let ephemeral_store = match req.guard::<&State<SharedEphemeralTokenStore>>().await {
+            Outcome::Success(store) => store,
+            _ => return Err(Status::Unauthorized),
+        };
+        match ephemeral_store.verify(&token) {
+            Some(scoped) => {
+                if let Some(required) = required_ephemeral_scope {
+                    if !scoped.has_scope(required) {
+                        if let Some(limiter) = &rate_limiter {
+                            limiter.record_failure(&client_ip);
+                        }
+                        return Err(Status::Forbidden);
+                    }
+                }
+                if let Some(limiter) = &rate_limiter {
+                    limiter.clear_ip(&client_ip);
+                }
+                return Ok(WritePrincipal::EphemeralToken(scoped));
+            }
+            None => {
+                if let Some(limiter) = &rate_limiter {
+                    limiter.record_failure(&client_ip);
+                }
+                return Err(Status::Unauthorized);
+            }
+        }
     }
 
     let store = match req.guard::<&State<SharedApiKeyStore>>().await {
@@ -900,6 +957,13 @@ async fn verify_service_write_credential(
             Err(Status::Unauthorized)
         }
     }
+}
+
+async fn verify_service_write_credential(
+    req: &Request<'_>,
+    token: String,
+) -> Result<WritePrincipal, Status> {
+    verify_service_credential_for_scope(req, token, Some(TokenScope::Write)).await
 }
 
 async fn session_identity(req: &Request<'_>, token: &str) -> Result<Option<String>, Status> {
@@ -1012,6 +1076,102 @@ impl<'r> FromRequest<'r> for RequireMutationWriteAuth {
             None if !closed => {
                 Outcome::Success(RequireMutationWriteAuth(WritePrincipal::Anonymous))
             }
+            None => Outcome::Error((Status::Unauthorized, ())),
+        }
+    }
+}
+
+async fn resolve_scoped_service_auth(
+    req: &Request<'_>,
+    required_ephemeral_scope: Option<TokenScope>,
+) -> Result<WritePrincipal, Status> {
+    let authorization = authorization_bearer(req)?;
+    let explicit_admission = single_header_value(req, MUTATION_WRITE_TOKEN_HEADER)?;
+    let (closed, allow_session_writes) = write_policy(req).await?;
+
+    let session_owner = match authorization.as_deref() {
+        Some(token) => session_identity(req, token).await?,
+        None => None,
+    };
+
+    let explicit_principal = match explicit_admission {
+        Some(token) => {
+            Some(verify_service_credential_for_scope(req, token, required_ephemeral_scope).await?)
+        }
+        None => None,
+    };
+
+    let compatibility_principal = if session_owner.is_none() {
+        match authorization {
+            Some(token) => Some(
+                verify_service_credential_for_scope(req, token, required_ephemeral_scope).await?,
+            ),
+            None => None,
+        }
+    } else {
+        None
+    };
+
+    let session_is_admitted = session_owner.is_some() && allow_session_writes;
+    if closed
+        && explicit_principal.is_none()
+        && compatibility_principal.is_none()
+        && !session_is_admitted
+    {
+        return Err(Status::Unauthorized);
+    }
+
+    Ok(match session_owner {
+        Some(pubkey_hash) => WritePrincipal::UserSession { pubkey_hash },
+        None => explicit_principal
+            .or(compatibility_principal)
+            .unwrap_or(WritePrincipal::Anonymous),
+    })
+}
+
+#[rocket::async_trait]
+impl<'r> FromRequest<'r> for RequireChannelAuth {
+    type Error = ();
+
+    async fn from_request(req: &'r Request<'_>) -> Outcome<Self, Self::Error> {
+        match resolve_scoped_service_auth(req, Some(TokenScope::Channel)).await {
+            Ok(principal) => Outcome::Success(RequireChannelAuth(principal)),
+            Err(status) => Outcome::Error((status, ())),
+        }
+    }
+}
+
+#[rocket::async_trait]
+impl<'r> FromRequest<'r> for RequireMcpAuth {
+    type Error = ();
+
+    async fn from_request(req: &'r Request<'_>) -> Outcome<Self, Self::Error> {
+        match resolve_scoped_service_auth(req, None).await {
+            Ok(principal) => Outcome::Success(RequireMcpAuth(principal)),
+            Err(status) => Outcome::Error((status, ())),
+        }
+    }
+}
+
+#[rocket::async_trait]
+impl<'r> FromRequest<'r> for OptionalScopedReadAuth {
+    type Error = ();
+
+    async fn from_request(req: &'r Request<'_>) -> Outcome<Self, Self::Error> {
+        let token = match authorization_bearer(req) {
+            Ok(Some(token)) if EphemeralTokenStore::is_ephemeral_token(&token) => token,
+            Ok(_) => return Outcome::Success(OptionalScopedReadAuth),
+            Err(_) => return Outcome::Success(OptionalScopedReadAuth),
+        };
+        let store = match req.guard::<&State<SharedEphemeralTokenStore>>().await {
+            Outcome::Success(s) => s,
+            _ => return Outcome::Error((Status::Unauthorized, ())),
+        };
+        match store.verify(&token) {
+            Some(scoped) if scoped.has_scope(TokenScope::Read) => {
+                Outcome::Success(OptionalScopedReadAuth)
+            }
+            Some(_) => Outcome::Error((Status::Forbidden, ())),
             None => Outcome::Error((Status::Unauthorized, ())),
         }
     }

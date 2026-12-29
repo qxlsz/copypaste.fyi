@@ -84,7 +84,11 @@ There is **no paste listing**. Canonical IDs are 43 random characters. Missing, 
 
 Encryption happens in the Rust service (AES-256-GCM / ChaCha20-Poly1305). TLS to the edge is required; plaintext and the key can still exist in the app (and, for AES/ChaCha, in the OCaml verifier) while a paste is written. Keys are not stored on purpose. This is **not** zero-knowledge.
 
-Burn-after-reading is best-effort. Link previews can consume a burn paste.
+Share the `/p/{id}` page for a one-time paste. Opening it or the legacy `/{id}` page waits for **Read once**. HEAD requests on paste routes return an empty 204 without checking availability. Burn remains best-effort. A lost response can use the only read.
+
+Direct GETs to `/api/pastes/{id}` and `/raw/{id}` remain consuming reads for existing tools. A scanner following those URLs, a bot submitting the read form or an explicit MCP read can use the link. Keep keys separate and send them in `X-Paste-Key`. Never automatically retry a consuming request.
+
+Upgrade Rocket before the frontend. The old browser's `X-Requested-With: XMLHttpRequest` GET now gets a 409 for one-time pastes. Reload with the new frontend to read. The new frontend requires the preview route and never falls back to the consuming GET on an older server.
 
 Hiding bytes in an image is not a security boundary. Server steganography stays off.
 
@@ -96,6 +100,8 @@ Read [SECURITY.md](SECURITY.md) and the [abuse runbook](docs/abuse-response.md) 
 |---|---|---|
 | `POST` | `/api/pastes` | Create. Public site: no token. Closed: write token. |
 | `GET` | `/api/pastes/{id}` | JSON. Encrypted: `X-Paste-Key` |
+| `GET` | `/api/pastes/{id}/preview` | Regular JSON or 409 for a one-time paste |
+| `POST` | `/api/pastes/{id}/read` | Deliberate read. Send Content-Type application/json and X-Paste-Key if encrypted |
 | `GET` | `/p/{id}` | Share page |
 | `GET` | `/raw/{id}` | Raw body |
 | `GET` | `/api/stats/summary` | This-instance counts |

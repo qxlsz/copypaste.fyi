@@ -12,8 +12,13 @@ on:
       - 'Cargo.toml'
       - 'src/**'
       - 'ocaml-crypto-verifier/**'
-      - '.github/workflows/deploy-fly.yml'
+      - '!ocaml-crypto-verifier/.dockerignore'
+      # Workflow-only changes must not restart a live memory store.
   workflow_dispatch: {}
+
+concurrency:
+  group: deploy-fly
+  cancel-in-progress: false
 
 jobs:
   deploy:
@@ -44,6 +49,11 @@ jobs:
         env:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
         run: flyctl auth whoami
+
+      - name: Check Fly machines before staging secrets
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: python3 scripts/check-fly-machines.py pre
 
       - name: Sync GitHub secrets onto Fly
         env:
@@ -76,11 +86,20 @@ jobs:
         run: flyctl config validate
 
       - name: Deploy app
+        id: rollout
         env:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
         run: |
-          flyctl deploy --remote-only --strategy rolling --auto-confirm --dockerfile Dockerfile.backend \
+          set -euo pipefail
+          python3 scripts/check-fly-machines.py pre
+          flyctl deploy --ha=false --remote-only --strategy immediate --auto-confirm --dockerfile Dockerfile.backend \
             --build-arg GIT_COMMIT="$(git rev-parse --short HEAD)"
+
+      - name: Check Fly machines after deploy
+        if: ${{ !cancelled() && (steps.rollout.outcome == 'success' || steps.rollout.outcome == 'failure') }}
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: python3 scripts/check-fly-machines.py post
 
       - name: Setup Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0

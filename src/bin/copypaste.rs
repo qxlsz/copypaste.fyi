@@ -1,10 +1,10 @@
-use std::io::{self, IsTerminal, Read};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use copypaste::PasteFormat;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 const HOST_ENV: &str = "COPYPASTE_HOST";
 const DEFAULT_HOST: &str = "http://127.0.0.1:8000";
@@ -26,18 +26,25 @@ enum Command {
     },
     /// Probe a running server (Docker HEALTHCHECK; exec form, no shell)
     Healthcheck {
-        /// Base URL of the copypaste server.
-        #[arg(long, env = HOST_ENV, default_value = DEFAULT_HOST)]
-        host: String,
+        /// Base URL of the copypaste server (defaults to COPYPASTE_HOST or ROCKET_PORT).
+        #[arg(long, env = HOST_ENV)]
+        host: Option<String>,
     },
     /// Submit text to a copypaste instance and print the resulting URL
     Send(SendArgs),
-    /// Read the clipboard, store it on the server, put the share URL back.
-    /// iTerm2, Ghostty, and cmux bind this after a selection copy.
-    Clip {
+    /// Read the clipboard (or piped stdin), store it on the server, put the share URL back.
+    /// Pass `--live` / `--stream` to pipe real-time terminal output to a live URL.
+    Clip(ClipArgs),
+    /// Run a local zero-knowledge MCP stdio bridge (for Claude Code, Cursor, Codex, Orca).
+    /// Encrypts/decrypts #zk= AES-256-GCM links locally and proxies remote MCP tools.
+    Mcp {
         /// Base URL of the copypaste server.
         #[arg(long, env = HOST_ENV, default_value = DEFAULT_HOST)]
         host: String,
+        /// Read the write or scoped bearer token from an owner-only file.
+        /// Falls back to COPYPASTE_AUTH_TOKEN when set. Never accepted in argv.
+        #[arg(long, value_name = "PATH")]
+        auth_token_file: Option<PathBuf>,
     },
     /// Config file management
     Config {
@@ -54,6 +61,51 @@ enum ConfigAction {
         #[arg(long)]
         path: Option<String>,
     },
+}
+
+/// Arguments for the `clip` subcommand.
+#[derive(Parser, Debug)]
+struct ClipArgs {
+    /// Base URL of the copypaste server.
+    #[arg(long, env = HOST_ENV, default_value = DEFAULT_HOST)]
+    host: String,
+
+    /// Stream piped stdin live to a real-time URL before EOF.
+    #[arg(long, alias = "stream")]
+    live: bool,
+
+    /// Copy the shareable URL to the OS clipboard (warn if unavailable).
+    #[arg(long, default_value_t = false)]
+    copy: bool,
+
+    /// Skip copying the shareable URL to the OS clipboard.
+    #[arg(long, conflicts_with = "copy")]
+    no_copy: bool,
+
+    /// Do not echo live stdin chunks through to stdout.
+    #[arg(long)]
+    quiet: bool,
+
+    /// Optional title displayed on the live stream viewer.
+    #[arg(long)]
+    title: Option<String>,
+
+    /// Stream or paste TTL, e.g. 5m, 30m, 2h (default 30m for live streams).
+    #[arg(long)]
+    ttl: Option<String>,
+
+    /// Keep the closed stream read-only until TTL instead of freezing to a paste.
+    #[arg(long)]
+    no_freeze: bool,
+
+    /// Read the write bearer token from an owner-only file. If omitted,
+    /// COPYPASTE_AUTH_TOKEN is used when set. Tokens are never accepted in argv.
+    #[arg(long, value_name = "PATH")]
+    auth_token_file: Option<PathBuf>,
+
+    /// Emit machine-readable JSON metadata to stderr (never includes write_token).
+    #[arg(long)]
+    json: bool,
 }
 
 /// Arguments for the `send` subcommand.
@@ -165,16 +217,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .block_on(handlers::launch())
         }
         Command::Healthcheck { host } => {
-            execute_healthcheck(&host)?;
+            let resolved = resolve_healthcheck_host(host);
+            execute_healthcheck(&resolved)?;
             Ok(())
         }
-        Command::Clip { host } => {
-            let url = execute_clip(&host)?;
-            if io::stdout().is_terminal() {
-                println!("Clipboard now holds {url}");
+        Command::Clip(args) => {
+            if args.live {
+                execute_live_clip(args)?;
             } else {
-                println!("{url}");
+                let url = execute_clip(args)?;
+                if io::stdout().is_terminal() {
+                    println!("Clipboard now holds {url}");
+                } else {
+                    println!("{url}");
+                }
             }
+            Ok(())
+        }
+        Command::Mcp {
+            host,
+            auth_token_file,
+        } => {
+            let base_url = validated_base_url(&host)?;
+            let auth_token = load_secret(
+                auth_token_file.as_deref(),
+                "COPYPASTE_AUTH_TOKEN",
+                "Auth token",
+                4096,
+            )?;
+            let bridge = copypaste::mcp_bridge::McpBridge::new(base_url, auth_token)?;
+            let stdin = io::stdin();
+            let stdout = io::stdout();
+            bridge.serve_stdio(stdin.lock(), stdout.lock())?;
             Ok(())
         }
         Command::Send(args) => {
@@ -344,6 +418,23 @@ fn validated_base_url(host: &str) -> io::Result<reqwest::Url> {
     Ok(url)
 }
 
+fn resolve_healthcheck_host(explicit: Option<String>) -> String {
+    if let Some(host) = explicit
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+    {
+        return host;
+    }
+    if let Ok(port_raw) = std::env::var("ROCKET_PORT") {
+        if let Ok(port) = port_raw.trim().parse::<u16>() {
+            if port > 0 {
+                return format!("http://127.0.0.1:{port}");
+            }
+        }
+    }
+    DEFAULT_HOST.to_string()
+}
+
 fn execute_healthcheck(host: &str) -> io::Result<()> {
     let base_url = validated_base_url(host)?;
     let url = base_url
@@ -410,15 +501,16 @@ fn write_os_clipboard(text: &str) -> io::Result<()> {
     Err(io::Error::other(last_error))
 }
 
-fn execute_clip(host: &str) -> io::Result<String> {
-    let args = SendArgs {
+fn execute_clip(args: ClipArgs) -> io::Result<String> {
+    let from_pipe = !io::stdin().is_terminal();
+    let send_args = SendArgs {
         text: None,
-        stdin: false,
-        clipboard: true,
-        host: host.to_string(),
-        auth_token_file: None,
+        stdin: from_pipe,
+        clipboard: !from_pipe,
+        host: args.host,
+        auth_token_file: args.auth_token_file,
         format: PasteFormat::PlainText,
-        ttl: None,
+        ttl: args.ttl,
         retention: 0,
         encryption_mode: CliEncryption::None,
         encryption_key_file: None,
@@ -426,9 +518,336 @@ fn execute_clip(host: &str) -> io::Result<String> {
         json: false,
         agent: false,
     };
-    let url = execute_send_receipt(args)?.url;
-    write_os_clipboard(&url)?;
+    let url = execute_send_receipt(send_args)?.url;
+    if !args.no_copy {
+        if let Err(err) = write_os_clipboard(&url) {
+            if args.copy || !from_pipe {
+                return Err(err);
+            }
+        }
+    }
     Ok(url)
+}
+
+#[derive(Deserialize)]
+struct LiveCreateResponse {
+    id: String,
+    view_url: String,
+    write_token: String,
+    expires_at: i64,
+}
+
+#[derive(Deserialize)]
+struct LiveCloseResponse {
+    #[serde(default)]
+    paste_url: Option<String>,
+}
+
+const LIVE_FLUSH_INTERVAL: Duration = Duration::from_millis(150);
+const LIVE_FLUSH_BYTES: usize = 8_192;
+const LIVE_MAX_APPEND_BYTES: usize = 32_768;
+
+fn parse_stream_ttl_seconds(ttl: Option<&str>) -> io::Result<Option<u64>> {
+    let Some(raw) = ttl else {
+        return Ok(None);
+    };
+    let minutes = parse_ttl(raw)?;
+    if minutes == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Stream --ttl must be at least 1m.",
+        ));
+    }
+    minutes
+        .checked_mul(60)
+        .map(Some)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Stream --ttl is too large."))
+}
+
+fn split_utf8_prefix(buf: &str, max_bytes: usize) -> (&str, &str) {
+    if buf.len() <= max_bytes {
+        return (buf, "");
+    }
+    let mut split_at = max_bytes;
+    while split_at > 0 && !buf.is_char_boundary(split_at) {
+        split_at -= 1;
+    }
+    if split_at == 0 {
+        let first_len = buf.chars().next().map(char::len_utf8).unwrap_or(0);
+        return (&buf[..first_len], &buf[first_len..]);
+    }
+    (&buf[..split_at], &buf[split_at..])
+}
+
+async fn flush_live_buffer(
+    client: &reqwest::Client,
+    append_url: &reqwest::Url,
+    write_token: &str,
+    pending: &mut String,
+) -> io::Result<()> {
+    while !pending.is_empty() {
+        let (head, rest) = split_utf8_prefix(pending, LIVE_MAX_APPEND_BYTES);
+        let chunk = head.to_owned();
+        let remaining = rest.to_owned();
+        let response = client
+            .post(append_url.clone())
+            .header("X-Stream-Token", write_token)
+            .json(&serde_json::json!({ "chunk": chunk }))
+            .send()
+            .await
+            .map_err(io::Error::other)?;
+        if !response.status().is_success() {
+            return Err(io::Error::other(format!(
+                "Live append failed with status: {}",
+                response.status()
+            )));
+        }
+        *pending = remaining;
+    }
+    Ok(())
+}
+
+fn execute_live_clip(args: ClipArgs) -> io::Result<()> {
+    let base_url = validated_base_url(&args.host)?;
+    let auth_token = load_secret(
+        args.auth_token_file.as_deref(),
+        "COPYPASTE_AUTH_TOKEN",
+        "Auth token",
+        4096,
+    )?;
+    let ttl_seconds = parse_stream_ttl_seconds(args.ttl.as_deref())?;
+    let freeze_on_close = !args.no_freeze;
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+
+    runtime.block_on(async move {
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(15))
+            .build()
+            .map_err(io::Error::other)?;
+
+        let create_url = base_url
+            .join("/api/streams")
+            .map_err(|_| io::Error::other("Invalid stream creation URL."))?;
+        if create_url.origin() != base_url.origin() {
+            return Err(io::Error::other("Stream URL left the request origin."));
+        }
+
+        let mut create_body = serde_json::Map::new();
+        create_body.insert("freeze_on_close".into(), serde_json::json!(freeze_on_close));
+        if let Some(title) = args.title.as_deref() {
+            create_body.insert("title".into(), serde_json::json!(title));
+        }
+        if let Some(ttl) = ttl_seconds {
+            create_body.insert("ttl_seconds".into(), serde_json::json!(ttl));
+        }
+
+        let mut request = client.post(create_url).json(&create_body);
+        if let Some(token) = auth_token.as_deref() {
+            request = request.header("X-CopyPaste-Write-Token", token);
+        }
+        let response = request.send().await.map_err(io::Error::other)?;
+        if !response.status().is_success() {
+            return Err(io::Error::other(format!(
+                "Failed to create live stream (status {})",
+                response.status()
+            )));
+        }
+        let created: LiveCreateResponse = response.json().await.map_err(io::Error::other)?;
+
+        let share_url = base_url
+            .join(&created.view_url)
+            .map_err(|_| io::Error::other("Server returned an invalid stream view URL."))?;
+        if share_url.origin() != base_url.origin()
+            || share_url.as_str().contains(&created.write_token)
+        {
+            return Err(io::Error::other(
+                "Server returned an unsafe stream view URL.",
+            ));
+        }
+
+        let share_url_str = share_url.to_string();
+        if args.json {
+            let line = serde_json::json!({
+                "copypaste": 1,
+                "live": true,
+                "id": created.id,
+                "url": share_url_str,
+                "expires_at": created.expires_at,
+            });
+            eprintln!("{line}");
+        } else {
+            eprintln!("{share_url_str}");
+        }
+        let _ = io::stderr().flush();
+
+        if !args.no_copy {
+            if let Err(err) = write_os_clipboard(&share_url_str) {
+                if args.copy {
+                    eprintln!("Warning: could not copy live URL to clipboard ({err})");
+                }
+            }
+        }
+
+        let append_url = base_url
+            .join(&format!("/api/streams/{}/append", created.id))
+            .map_err(|_| io::Error::other("Invalid stream append URL."))?;
+        let close_url = base_url
+            .join(&format!("/api/streams/{}/close", created.id))
+            .map_err(|_| io::Error::other("Invalid stream close URL."))?;
+
+        // Read stdin on a dedicated blocking thread so SIGINT and flush timers
+        // remain responsive while stdin is waiting for upstream command output.
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(64);
+        std::thread::spawn(move || {
+            let mut stdin = io::stdin();
+            let mut buf = [0u8; 4096];
+            let mut carry: Vec<u8> = Vec::new();
+            loop {
+                match stdin.read(&mut buf) {
+                    Ok(0) => {
+                        if !carry.is_empty() {
+                            let tail = String::from_utf8_lossy(&carry).into_owned();
+                            let _ = tx.blocking_send(tail);
+                        }
+                        break;
+                    }
+                    Ok(n) => {
+                        carry.extend_from_slice(&buf[..n]);
+                        let text = match std::str::from_utf8(&carry) {
+                            Ok(valid) => {
+                                let out = valid.to_owned();
+                                carry.clear();
+                                out
+                            }
+                            Err(err) => {
+                                let valid_up_to = err.valid_up_to();
+                                let mut out = String::new();
+                                if valid_up_to > 0 {
+                                    out.push_str(
+                                        std::str::from_utf8(&carry[..valid_up_to])
+                                            .unwrap_or_default(),
+                                    );
+                                }
+                                if let Some(invalid_len) = err.error_len() {
+                                    out.push('\u{FFFD}');
+                                    carry.drain(..valid_up_to + invalid_len);
+                                } else {
+                                    carry.drain(..valid_up_to);
+                                }
+                                out
+                            }
+                        };
+                        if !text.is_empty() && tx.blocking_send(text).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let mut pending = String::new();
+        let mut stdout = io::stdout();
+        let mut flush_tick = tokio::time::interval(LIVE_FLUSH_INTERVAL);
+        flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        flush_tick.tick().await;
+
+        let ctrl_c = tokio::signal::ctrl_c();
+        tokio::pin!(ctrl_c);
+
+        let mut stream_err: Option<io::Error> = None;
+
+        loop {
+            tokio::select! {
+                _ = &mut ctrl_c => {
+                    break;
+                }
+                _ = flush_tick.tick() => {
+                    if !pending.is_empty() {
+                        if let Err(err) = flush_live_buffer(&client, &append_url, &created.write_token, &mut pending).await {
+                            stream_err = Some(err);
+                            break;
+                        }
+                    }
+                }
+                maybe_chunk = rx.recv() => {
+                    match maybe_chunk {
+                        Some(chunk) => {
+                            if !args.quiet {
+                                let _ = stdout.write_all(chunk.as_bytes());
+                                let _ = stdout.flush();
+                            }
+                            // Strip NUL bytes defensively so binary noise never breaks UTF-8 JSON streaming.
+                            let clean = if chunk.contains('\0') {
+                                chunk.replace('\0', "\u{FFFD}")
+                            } else {
+                                chunk
+                            };
+                            pending.push_str(&clean);
+                            if pending.len() >= LIVE_FLUSH_BYTES {
+                                if let Err(err) = flush_live_buffer(&client, &append_url, &created.write_token, &mut pending).await {
+                                    stream_err = Some(err);
+                                    break;
+                                }
+                            }
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+
+        if stream_err.is_none() && !pending.is_empty() {
+            if let Err(err) =
+                flush_live_buffer(&client, &append_url, &created.write_token, &mut pending).await
+            {
+                stream_err = Some(err);
+            }
+        }
+
+        // Always attempt to close & freeze cleanly on EOF or SIGINT.
+        if let Ok(close_resp) = client
+            .post(close_url)
+            .header("X-Stream-Token", &created.write_token)
+            .json(&serde_json::json!({ "freeze": freeze_on_close }))
+            .send()
+            .await
+        {
+            if close_resp.status().is_success() {
+                if let Ok(closed) = close_resp.json::<LiveCloseResponse>().await {
+                    if let Some(paste_path) = closed.paste_url {
+                        if let Ok(frozen_url) = base_url.join(&paste_path) {
+                            if frozen_url.origin() == base_url.origin() {
+                                if args.json {
+                                    eprintln!(
+                                        "{}",
+                                        serde_json::json!({
+                                            "copypaste": 1,
+                                            "live": false,
+                                            "id": created.id,
+                                            "frozen_url": frozen_url.to_string(),
+                                        })
+                                    );
+                                } else if io::stderr().is_terminal() {
+                                    eprintln!("Frozen paste: {frozen_url}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        match stream_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    })
 }
 
 fn read_os_clipboard() -> io::Result<String> {
@@ -916,10 +1335,52 @@ mod tests {
         assert!(cli.is_ok());
         match cli.expect("clip") {
             Cli {
-                command: Command::Clip { host },
-            } => assert_eq!(host, "http://127.0.0.1:8000"),
+                command: Command::Clip(args),
+            } => {
+                assert_eq!(args.host, "http://127.0.0.1:8000");
+                assert!(!args.live);
+            }
             _ => panic!("expected clip"),
         }
+    }
+
+    #[test]
+    fn clip_supports_live_and_stream_alias() {
+        for flag in ["--live", "--stream"] {
+            let cli = Cli::try_parse_from([
+                "copypaste",
+                "clip",
+                flag,
+                "--host",
+                "http://127.0.0.1:8000",
+                "--no-copy",
+                "--ttl",
+                "15m",
+                "--title",
+                "deploy log",
+            ])
+            .expect("clip live parse");
+            match cli.command {
+                Command::Clip(args) => {
+                    assert!(args.live);
+                    assert!(args.no_copy);
+                    assert_eq!(args.ttl.as_deref(), Some("15m"));
+                    assert_eq!(args.title.as_deref(), Some("deploy log"));
+                }
+                _ => panic!("expected clip"),
+            }
+        }
+    }
+
+    #[test]
+    fn split_utf8_prefix_never_splits_multibyte_codepoints() {
+        let text = "a😀b";
+        let (head, rest) = split_utf8_prefix(text, 2);
+        assert_eq!(head, "a");
+        assert_eq!(rest, "😀b");
+        let (head2, rest2) = split_utf8_prefix(rest, 2);
+        assert_eq!(head2, "😀");
+        assert_eq!(rest2, "b");
     }
 
     #[test]

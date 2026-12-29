@@ -1,247 +1,181 @@
 # Self-host copypaste
 
-You run the same binary as [copypaste.fyi](https://www.copypaste.fyi). Nothing is uploaded to us.
+## One-command single-container self-hosting (SQLite + embedded UI)
 
-## Which instructions?
+The combined container image embeds the React UI inside the `copypaste` binary
+(`--features embedded-frontend`), runs as non-root UID `65532` on distroless,
+and stores pastes + zero-PII aggregate metrics durably in SQLite on `/data`.
 
-Pick one row. Ignore the rest.
-
-| I am... | I want... | Follow |
-|---|---|---|
-| Grok / Grokbot VM on Ubuntu | a server on this VM | `./scripts/agent-setup.sh --serve` |
-| Cursor cloud agent | a server on this VM | same script |
-| Ubuntu / Debian laptop | a server on this box | same `agent-setup.sh` path |
-| Apple | a server on this Mac | brew, then `brew services start copypaste` |
-| Ubuntu / Debian / Fedora | a server on this box | `install.sh` or cargo, then `copypaste serve` |
-| Windows | a server on this PC | `install.ps1`, then `copypaste serve` |
-| I have Docker | a container | `docker compose up --build` |
-| AWS EC2 / Lightsail / any VM | a server on that box | About picker: AWS / any VM |
-| Any of the above | encrypted store + Grok connector | About picker: Encrypted store + Grok connector. MCP at `/mcp`. |
-| Any of the above | only send to copypaste.fyi | CLI `send --host https://www.copypaste.fyi`. No serve. |
-
-The site About page has the same picker.
-
-## 1. Pick one install
-
-
-Apple / Linux with Homebrew:
-
-```bash
-brew install qxlsz/copypaste/copypaste
+```sh
+docker run -d --name copypaste \
+  -p 127.0.0.1:8080:8080 \
+  -v copypaste_data:/data \
+  -e ROCKET_PORT=8080 \
+  -e STORAGE_BACKEND=sqlite \
+  -e COPYPASTE_PASTE_SQLITE_PATH=/data/copypaste-pastes.db \
+  -e COPYPASTE_ALLOWED_ORIGINS=http://127.0.0.1:8080 \
+  ghcr.io/qxlsz/copypaste
 ```
 
-Any OS with Rust:
+Or launch with the minimal single-container Compose file:
 
-```bash
-cargo install copypaste
+```sh
+docker compose -f docker-compose.selfhost.yml up -d
+curl -fsS http://127.0.0.1:8080/healthz
 ```
 
-Windows PowerShell:
+For automatic HTTPS, place Caddy in front of `127.0.0.1:8080` using
+[`Caddyfile.example`](../Caddyfile.example) (`flush_interval -1` keeps real-time
+SSE telemetry unbuffered) and set `COPYPASTE_ALLOWED_ORIGINS=https://paste.example.com`.
 
-```powershell
-irm https://www.copypaste.fyi/install.ps1 | iex
+### Build a standalone single binary from source
+
+```sh
+(cd frontend && npm ci && npm run build)
+cargo build --release --locked --features embedded-frontend --bin copypaste
+
+STORAGE_BACKEND=sqlite \
+COPYPASTE_PASTE_SQLITE_PATH=./data/copypaste-pastes.db \
+COPYPASTE_ALLOWED_ORIGINS=http://127.0.0.1:8000 \
+./target/release/copypaste serve
 ```
 
-Or the detector:
+The resulting binary serves the SPA, API, `/healthz`, and durable SQLite with
+zero external static directory required. Setting `COPYPASTE_STATIC_DIR` overrides
+the embedded UI with files from disk when needed.
 
-```bash
-curl -fsSL https://www.copypaste.fyi/install.sh | sh
+### Operator telemetry & Prometheus metrics
+
+Private operator endpoints require `COPYPASTE_ADMIN_TOKEN` via `Authorization: Bearer <token>`
+(never in URL query strings) unless `COPYPASTE_PUBLIC_STATS=true`:
+
+- `/stats` — live SSE operator telemetry console (`Live 5m`, `1h`, `24h`, `7d`)
+- `GET /api/stats/stream` — header-authenticated Server-Sent Events stream
+- `GET /metrics` and `GET /api/metrics` — Prometheus text exposition format (`0.0.4`), zero PII
+
+## Start locally from a clean checkout (with OCaml crypto verifier)
+
+Use Docker with the Compose plugin supporting `up --wait` and a local Linux
+container engine. Run these commands at the repository root. The first build
+downloads the toolchains and dependencies. You need no account or external
+database. The example permits anonymous writes on loopback.
+
+```sh
+# Optional configuration for a fresh checkout. Keep any existing .env.
+(umask 077 && cp -n .env.example .env)
+
+# Optional local preflight with Python 3.9+ and Compose
+python3 scripts/self-host.py
+
+docker compose -f docker-compose.yml up --build -d --wait
+docker compose -f docker-compose.yml ps
 ```
 
-From a Grok VM or Cursor cloud agent:
+The app build uses `Dockerfile.dockerignore` and the verifier has its own
+`ocaml-crypto-verifier/.dockerignore`. Both allow only build inputs. Keep
+credentials outside source and public asset files. Update these lists when
+adding build inputs.
 
-```bash
-git clone https://github.com/qxlsz/copypaste.fyi.git
-cd copypaste.fyi
-./scripts/agent-setup.sh
-./scripts/agent-setup.sh --serve
+The preflight reads resolved settings in memory and prints a short summary.
+It checks the local defaults, credentials, port, strict verification and store
+configuration. It starts nothing and cannot check port availability, daemon
+health, credential validity or network access. Compose also works without
+Python or a dotenv file. Shell variables override `.env`. Keep `.env` private,
+including from other local accounts. Docker administrators can inspect the
+container environment. Avoid printing resolved Compose output or sharing logs.
+
+Expect both services to be healthy. Open <http://127.0.0.1:8000>, type a
+disposable note and choose **Get link**. Copy the link into a new tab and
+verify the text. Repeat with **Encrypt** and a throwaway passphrase to
+exercise strict server-side verification. Rocket and the OCaml service can
+handle plaintext and key material. Keep the verifier on the internal network.
+
+- **Port busy** — set `COPYPASTE_HOST_PORT=18080` in `.env` and use that
+  port in the browser. Only the host port changes. Leave
+  `COPYPASTE_ALLOWED_ORIGINS` empty for the matching loopback defaults.
+- **Verifier unhealthy** — check `docker compose -f docker-compose.yml ps -a`.
+  Check the verifier build, memory and private network alias
+  `crypto-verifier.internal`. Compose waits for the verifier before starting
+  Rocket. Strict encrypted creates fail if verification later goes offline.
+  The app's `/api/health` checks liveness only. Test creates to check the
+  verifier and store.
+- **Stop** — `docker compose -f docker-compose.yml down` removes the stack
+  and loses RAM pastes. The named data volume remains. Avoid `down -v`.
+  Rebuilding or applying settings can recreate containers and lose RAM too.
+
+## Control access
+
+Anyone who can reach the default service can write, including local processes.
+Loopback links work on the host. For other users put a TLS reverse proxy on
+the host, allow only the intended clients, set `COPYPASTE_ALLOWED_ORIGINS`
+to the exact browser origins including scheme and non-default port, and open
+the site at its external address. CORS alone cannot restrict API clients.
+Use a trusted IP header only if the proxy overwrites it and clients cannot
+bypass the proxy. Set rate limits before exposing anonymous writes.
+
+For a locked instance, set `COPYPASTE_REQUIRE_WRITE_AUTH=true` and supply
+`COPYPASTE_AUTH_TOKEN` privately in `.env`. Use 43–128 random base64url
+characters from a password manager. A token alone leaves anonymous writes
+open. Keep `COPYPASTE_ALLOW_SESSION_WRITES=false`. An optional separate
+`COPYPASTE_ADMIN_TOKEN` also grants writes and unlocks administration.
+Keep it out of ordinary clients. Recheck configuration and repeat the
+Compose command after planning for any RAM loss.
+
+Check that an anonymous create returns 401 using a disposable sample.
+
+```sh
+curl -q --noproxy '*' -sS -o /dev/null -w '%{http_code}\n' \
+  -H 'Content-Type: application/json' \
+  -d '{"content":"disposable check","format":"plain_text"}' \
+  http://127.0.0.1:8000/api/pastes
 ```
 
+With the CLI installed, put
+the write token alone in a private mode-0600 file outside the checkout
+and verify an authenticated create.
 
-## 2. Start a local server
-
-Open writes, memory only, localhost:
-
-```bash
-ROCKET_ADDRESS=127.0.0.1 \
-COPYPASTE_FORCE_MEMORY=true \
-COPYPASTE_REQUIRE_WRITE_AUTH=false \
-copypaste serve
-```
-
-Open http://127.0.0.1:8000
-
-Apple / Linuxbrew, same thing as a service:
-
-```bash
-brew services start copypaste
-```
-
-Linux systemd (unit file in `contrib/systemd/copypaste.service`):
-
-```bash
-sudo cp contrib/systemd/copypaste.service /etc/systemd/system/
-sudo systemctl enable --now copypaste
-```
-
-Docker, from a clone. Compose always starts the OCaml verifier and waits for
-its health check. Setting `COPYPASTE_REQUIRE_CRYPTO_VERIFICATION=false` in
-`.env` makes verification failures non-blocking after startup.
-
-```bash
-docker compose up --build
-# Bind only loopback if you do not want the LAN to hit port 8000:
-#   ports: ["127.0.0.1:8000:8000"]
-# Add every browser origin you use to COPYPASTE_ALLOWED_ORIGINS
-# (https://paste.lan, http://192.168.x.x:8000). Default CORS is the
-# public site and will 403 your LAN UI.
-# http://127.0.0.1:8000
-```
-
-Dev pair (Rust API :8000, Vite :5173):
-
-```bash
-ROCKET_ADDRESS=127.0.0.1 ./scripts/run_both.sh
-```
-
-Installer shortcut:
-
-```bash
-curl -fsSL https://www.copypaste.fyi/install.sh | sh -s -- --serve
-```
-
-## 3. Use your instance
-
-Point every client at the same host. Default is `http://127.0.0.1:8000`.
-
-```bash
+```sh
 export COPYPASTE_HOST=http://127.0.0.1:8000
-copypaste send "notes from this box"
-copypaste clip
-copypaste healthcheck
+printf '%s' 'disposable check' | copypaste send --auth-token-file "$HOME/write.token"
 ```
 
-`send`, `clip`, and `healthcheck` use `COPYPASTE_HOST` when `--host` is omitted.
+API clients use the `X-CopyPaste-Write-Token` header. Keep credentials out of
+arguments, links and logs. Locking writes leaves plain links readable by
+anyone with access. Private stats require admin access by default.
 
-Clipboard after a terminal copy (iTerm2 / Ghostty / cmux):
+## Choose storage before creating pastes
 
-```bash
-copypaste clip
+- **Memory** is the default. Run one app process. Restarts, crashes, deploys
+  and replacement lose its pastes. The `data` volume keeps the SQLite API-key
+  database only. Protect it and keep its directory owned by UID 65532 with
+  mode 0700. A separate volume starts with separate keys.
+- **Redis REST** is optional. Set `COPYPASTE_PERSISTENCE_BACKEND=redis`,
+  `UPSTASH_REDIS_REST_URL` to a clean HTTPS origin and
+  `UPSTASH_REDIS_REST_TOKEN` privately. A TCP Redis endpoint cannot be used.
+  Check for any force-memory overrides. Redis receives paste data and
+  availability depends on the provider, credentials, eviction and retention.
+  Switching stores does not migrate existing data. Verify a disposable
+  non-burning paste survives a planned test restart before relying on it.
+  Test backups separately. Local caches and rate limits still exist per
+  process. Shared storage alone gives no guarantee of coordinated multi-node
+  burns, deletes or quotas. Vault is disabled.
+
+## Other launch options
+
+See [packaging](packaging.md) for CLI installation and
+[terminals](terminals.md) for clipboard integration. On Ubuntu or Debian,
+`./scripts/agent-setup.sh --serve` is also available. A native binary
+reads exported settings separately from Compose. For local anonymous use
+with memory and without the Compose verifier, run from the checkout.
+
+```sh
+ROCKET_ADDRESS=127.0.0.1 COPYPASTE_FORCE_MEMORY=true \
+COPYPASTE_ALLOWED_ORIGINS=http://127.0.0.1:8000 \
+COPYPASTE_REQUIRE_WRITE_AUTH=false copypaste serve
 ```
 
-That posts the current clipboard and puts the `/p/{id}` URL back. Bindings: [terminals.md](terminals.md).
-
-Browser: open that host, type, Get link.
-
-Mac Services menu: `./contrib/macos/install-quick-action.sh` then set `COPYPASTE_HOST=http://127.0.0.1:8000`.
-
-## 4. Lock writes (company box)
-
-```bash
-export COPYPASTE_REQUIRE_WRITE_AUTH=true
-export COPYPASTE_AUTH_TOKEN='replace-with-43-to-128-base64url-chars'
-ROCKET_ADDRESS=127.0.0.1 copypaste serve
-```
-
-Clients send `X-CopyPaste-Write-Token: <credential>`. Never put the token on argv.
-
-```bash
-export COPYPASTE_HOST=http://127.0.0.1:8000
-copypaste send --auth-token-file ./write.token "secret"
-```
-
-`clip` has no `--auth-token-file`. It still posts a create, so point it at the same host and put the token in the environment:
-
-```bash
-export COPYPASTE_HOST=http://127.0.0.1:8000
-export COPYPASTE_AUTH_TOKEN="$(cat ./write.token)"
-copypaste clip
-```
-
-## 5. What the public site does vs you
-
-| | copypaste.fyi | your host |
-|---|---|---|
-| Writes | open | open until you set `COPYPASTE_REQUIRE_WRITE_AUTH=true` |
-| Store | in-memory on one Fly VM | memory, or Redis if you set Upstash vars |
-| Bind | public HTTPS | `ROCKET_ADDRESS=127.0.0.1` unless you change it |
-| Verifier | OCaml VM on Fly | optional; local serve works without it |
-
-Do not point `ROCKET_ADDRESS` at `0.0.0.0` unless you mean to expose the port.
-
-## 6. AWS and where pastes live
-
-The binary does not care if the VM is AWS, GCP, a Pi, or a Grok box. Pastes are not stored in S3.
-
-| Store | Env | Survives restart |
-|---|---|---|
-| Memory | `COPYPASTE_FORCE_MEMORY=true` | No |
-| Upstash Redis REST | `COPYPASTE_PERSISTENCE_BACKEND=redis` plus `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` | Yes |
-
-Do not set `COPYPASTE_FORCE_MEMORY` when you want Redis. ElastiCache TCP Redis and S3 buckets are not backends.
-
-AWS sketch:
-
-```bash
-# Ubuntu AMI
-sudo apt-get update
-sudo apt-get install -y git build-essential pkg-config libssl-dev
-git clone https://github.com/qxlsz/copypaste.fyi.git
-cd copypaste.fyi
-./scripts/agent-setup.sh
-export COPYPASTE_PERSISTENCE_BACKEND=redis
-export UPSTASH_REDIS_REST_URL='https://...'
-export UPSTASH_REDIS_REST_TOKEN='...'
-ROCKET_ADDRESS=127.0.0.1 copypaste serve
-```
-
-Put Caddy or nginx on 443 in front. Open the security group only to that proxy.
-
-## 7. Abuse, rate limits, internal-only
-
-Public copypaste.fyi stays anonymous. Stats "From" is the **referrer host** of a pageview, not a writer. `expaste.com` is another pastebin. People opened share pages from there. That is not a write flood.
-
-On your box, copy [.env.example](../.env.example) next to `docker-compose.yml` and set what you want:
-
-| Knob | What it does |
-|---|---|---|
-| `COPYPASTE_RATE_LIMIT_CREATES` | Creates per IP per minute. `0` off |
-| `COPYPASTE_RATE_LIMIT_READS` | Reads per IP per minute. `0` off |
-| `COPYPASTE_BAN_AFTER` | After this many create 429s, ban the IP |
-| `COPYPASTE_BAN_SECONDS` | Ban length. Default 600 |
-| `COPYPASTE_REQUIRE_CHALLENGE=true` | Browser must fetch `GET /api/challenge` and send `X-CopyPaste-Challenge` |
-| `COPYPASTE_REQUIRE_WRITE_AUTH=true` | Closes anonymous Get link. Token in `X-CopyPaste-Write-Token` |
-| `COPYPASTE_ALLOWED_ORIGINS` | Browser origins that may call the API |
-| `COPYPASTE_PUBLIC_STATS` | `false` hides `/api/stats/*` unless `Authorization: Bearer` is the admin token |
-
-Internal LAN example:
-
-```bash
-COPYPASTE_REQUIRE_WRITE_AUTH=true
-COPYPASTE_AUTH_TOKEN=<43-128 base64url chars>
-COPYPASTE_REQUIRE_CHALLENGE=true
-COPYPASTE_RATE_LIMIT_CREATES=20
-COPYPASTE_BAN_AFTER=8
-COPYPASTE_ALLOWED_ORIGINS=http://127.0.0.1:8000
-docker compose up --build
-```
-
-## 8. Public Fly secrets from GitHub
-
-Do not put tokens in `fly.toml` or the repo. Store them as GitHub Actions **secrets** (not variables):
-
-- `FLY_API_TOKEN` already deploys the app
-- `COPYPASTE_ADMIN_TOKEN` unlocks `/stats` and moderation
-- `COPYPASTE_AUTH_TOKEN` optional write token for a closed box
-
-Repo → Settings → Secrets and variables → Actions → New repository secret.
-
-The next `Deploy backend to Fly.io` run copies non-empty values onto Fly (`flyctl secrets set --stage`) and the deploy applies them. Empty GitHub secrets are skipped so a missing value does not wipe Fly.
-
-Generate a token once, save it in a password manager, then paste the same value into GitHub:
-
-```bash
-openssl rand -base64 48 | tr '+/' '-_' | tr -d '=' | head -c 48
-```
-
-See the [environment reference](environment.md) for defaults and Compose overrides.
+Native verification is optional by default. See the
+[environment reference](environment.md) for limits, origin settings,
+challenge tickets, banning, proxy configuration and strict mode.
+Public Fly operators should read the [memory deployment runbook](fly-memory.md)
+before staging changes. Leave the public site anonymous.
