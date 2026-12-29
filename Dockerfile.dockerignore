@@ -3,6 +3,7 @@
 **
 !Cargo.toml
 !Cargo.lock
+!build.rs
 !src/**/*.rs
 !static/index.html
 !static/copypaste.json

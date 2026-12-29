@@ -1012,6 +1012,10 @@ impl PasteStore for SqlitePasteStore {
             .await
     }
 
+    fn backend_name(&self) -> &'static str {
+        "sqlite"
+    }
+
     async fn purge_expired(&self) -> Result<usize, PersistenceError> {
         let conn = Arc::clone(&self.conn);
         let now = current_epoch_secs();

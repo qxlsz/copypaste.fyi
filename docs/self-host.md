@@ -1,6 +1,59 @@
 # Self-host copypaste
 
-## Start locally from a clean checkout
+## One-command single-container self-hosting (SQLite + embedded UI)
+
+The combined container image embeds the React UI inside the `copypaste` binary
+(`--features embedded-frontend`), runs as non-root UID `65532` on distroless,
+and stores pastes + zero-PII aggregate metrics durably in SQLite on `/data`.
+
+```sh
+docker run -d --name copypaste \
+  -p 127.0.0.1:8080:8080 \
+  -v copypaste_data:/data \
+  -e ROCKET_PORT=8080 \
+  -e STORAGE_BACKEND=sqlite \
+  -e COPYPASTE_PASTE_SQLITE_PATH=/data/copypaste-pastes.db \
+  -e COPYPASTE_ALLOWED_ORIGINS=http://127.0.0.1:8080 \
+  ghcr.io/qxlsz/copypaste
+```
+
+Or launch with the minimal single-container Compose file:
+
+```sh
+docker compose -f docker-compose.selfhost.yml up -d
+curl -fsS http://127.0.0.1:8080/healthz
+```
+
+For automatic HTTPS, place Caddy in front of `127.0.0.1:8080` using
+[`Caddyfile.example`](../Caddyfile.example) (`flush_interval -1` keeps real-time
+SSE telemetry unbuffered) and set `COPYPASTE_ALLOWED_ORIGINS=https://paste.example.com`.
+
+### Build a standalone single binary from source
+
+```sh
+(cd frontend && npm ci && npm run build)
+cargo build --release --locked --features embedded-frontend --bin copypaste
+
+STORAGE_BACKEND=sqlite \
+COPYPASTE_PASTE_SQLITE_PATH=./data/copypaste-pastes.db \
+COPYPASTE_ALLOWED_ORIGINS=http://127.0.0.1:8000 \
+./target/release/copypaste serve
+```
+
+The resulting binary serves the SPA, API, `/healthz`, and durable SQLite with
+zero external static directory required. Setting `COPYPASTE_STATIC_DIR` overrides
+the embedded UI with files from disk when needed.
+
+### Operator telemetry & Prometheus metrics
+
+Private operator endpoints require `COPYPASTE_ADMIN_TOKEN` via `Authorization: Bearer <token>`
+(never in URL query strings) unless `COPYPASTE_PUBLIC_STATS=true`:
+
+- `/stats` — live SSE operator telemetry console (`Live 5m`, `1h`, `24h`, `7d`)
+- `GET /api/stats/stream` — header-authenticated Server-Sent Events stream
+- `GET /metrics` and `GET /api/metrics` — Prometheus text exposition format (`0.0.4`), zero PII
+
+## Start locally from a clean checkout (with OCaml crypto verifier)
 
 Use Docker with the Compose plugin supporting `up --wait` and a local Linux
 container engine. Run these commands at the repository root. The first build

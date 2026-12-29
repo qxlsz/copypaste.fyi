@@ -137,13 +137,17 @@ fn error(id: &Value, (code, message): RpcError) -> Json<Value> {
 pub(super) async fn mcp_rpc(
     _transport: Transport,
     _read: ReadRateLimit,
-    _auth: RequireWriteAuth,
+    auth: RequireWriteAuth,
     limiter: &State<PasteRateLimiter>,
+    burst: &State<SharedBurstDefense>,
+    challenges: &State<SharedChallengeStore>,
+    telemetry: &State<SharedTelemetry>,
     store: &State<SharedPasteStore>,
     features: &State<FeaturePolicy>,
     blocked: &State<BlockedPasteIds>,
     onion: OnionAccess,
     client: ClientKey,
+    challenge_header: ChallengeHeader,
     body: Result<Json<Value>, rocket::serde::json::Error<'_>>,
 ) -> Result<Json<Value>, Status> {
     let body = match body {
@@ -178,6 +182,11 @@ pub(super) async fn mcp_rpc(
     } else if method == "tools/call" {
         let ctx = ToolContext {
             limiter,
+            burst: burst.inner(),
+            challenges: challenges.inner(),
+            telemetry: telemetry.inner(),
+            principal: &auth.0,
+            challenge_token: challenge_header.0.as_deref(),
             store,
             features,
             blocked,
@@ -262,6 +271,11 @@ fn dispatch(method: &str, params: &Value) -> Result<Value, RpcError> {
 
 struct ToolContext<'a> {
     limiter: &'a PasteRateLimiter,
+    burst: &'a SharedBurstDefense,
+    challenges: &'a SharedChallengeStore,
+    telemetry: &'a SharedTelemetry,
+    principal: &'a WritePrincipal,
+    challenge_token: Option<&'a str>,
     store: &'a SharedPasteStore,
     features: &'a FeaturePolicy,
     blocked: &'a BlockedPasteIds,
@@ -335,19 +349,39 @@ impl ToolContext<'_> {
                     ..Default::default()
                 };
                 if !self.limiter.allow_create(self.client) {
-                    self.store
-                        .record_metric(
-                            crate::MetricEventKind::DeniedRequest,
-                            crate::MetricSource::Mcp,
-                        )
-                        .await;
+                    record_metric_event(
+                        self.store,
+                        self.telemetry,
+                        crate::MetricEventKind::DeniedRequest,
+                        crate::MetricSource::Mcp,
+                    )
+                    .await;
                     return Ok(failure("Too many creates. Wait a minute."));
+                }
+                if check_adaptive_burst(
+                    self.burst,
+                    self.challenges,
+                    self.store,
+                    self.telemetry,
+                    self.principal,
+                    self.client,
+                    self.challenge_token,
+                    crate::MetricSource::Mcp,
+                )
+                .await
+                .is_err()
+                {
+                    return Ok(failure("Too many rapid requests. Slow down and retry."));
                 }
                 match create_paste_internal(self.store, request, self.onion, self.features).await {
                     Ok(created) => {
-                        self.store
-                            .record_metric(crate::MetricEventKind::Create, crate::MetricSource::Mcp)
-                            .await;
+                        record_metric_event(
+                            self.store,
+                            self.telemetry,
+                            crate::MetricEventKind::Create,
+                            crate::MetricSource::Mcp,
+                        )
+                        .await;
                         let mut data = json!({"id": created.id, "url": created.shareable_url, "encrypted": key.is_some()});
                         if let Some(url) = created.short_url {
                             data["shortUrl"] = json!(url);
@@ -355,12 +389,13 @@ impl ToolContext<'_> {
                         Ok(success(data, None))
                     }
                     Err(_) => {
-                        self.store
-                            .record_metric(
-                                crate::MetricEventKind::DeniedRequest,
-                                crate::MetricSource::Mcp,
-                            )
-                            .await;
+                        record_metric_event(
+                            self.store,
+                            self.telemetry,
+                            crate::MetricEventKind::DeniedRequest,
+                            crate::MetricSource::Mcp,
+                        )
+                        .await;
                         Ok(failure("Unable to create paste."))
                     }
                 }
@@ -401,49 +436,57 @@ impl ToolContext<'_> {
                 let text = match decrypt_content(&paste.content, key) {
                     Ok(text) => text,
                     Err(DecryptError::MissingKey) => {
-                        self.store
-                            .record_metric(
-                                crate::MetricEventKind::DeniedRequest,
-                                crate::MetricSource::Mcp,
-                            )
-                            .await;
+                        record_metric_event(
+                            self.store,
+                            self.telemetry,
+                            crate::MetricEventKind::DeniedRequest,
+                            crate::MetricSource::Mcp,
+                        )
+                        .await;
                         return Ok(failure("Encrypted. Pass key."));
                     }
                     Err(_) => {
-                        self.store
-                            .record_metric(
-                                crate::MetricEventKind::DeniedRequest,
-                                crate::MetricSource::Mcp,
-                            )
-                            .await;
+                        record_metric_event(
+                            self.store,
+                            self.telemetry,
+                            crate::MetricEventKind::DeniedRequest,
+                            crate::MetricSource::Mcp,
+                        )
+                        .await;
                         return Ok(failure("Unable to decrypt."));
                     }
                 };
                 if paste.burn_after_reading {
                     match self.store.consume_paste(id).await {
                         Ok(Some(_)) => {
-                            self.store
-                                .record_metric(
-                                    crate::MetricEventKind::BurnRead,
-                                    crate::MetricSource::Mcp,
-                                )
-                                .await;
+                            record_metric_event(
+                                self.store,
+                                self.telemetry,
+                                crate::MetricEventKind::BurnRead,
+                                crate::MetricSource::Mcp,
+                            )
+                            .await;
                         }
                         Ok(None) => {
-                            self.store
-                                .record_metric(
-                                    crate::MetricEventKind::DeniedRequest,
-                                    crate::MetricSource::Mcp,
-                                )
-                                .await;
+                            record_metric_event(
+                                self.store,
+                                self.telemetry,
+                                crate::MetricEventKind::DeniedRequest,
+                                crate::MetricSource::Mcp,
+                            )
+                            .await;
                             return Ok(missing);
                         }
                         Err(_) => return Ok(failure("Unable to consume burn paste.")),
                     }
                 } else {
-                    self.store
-                        .record_metric(crate::MetricEventKind::Read, crate::MetricSource::Mcp)
-                        .await;
+                    record_metric_event(
+                        self.store,
+                        self.telemetry,
+                        crate::MetricEventKind::Read,
+                        crate::MetricSource::Mcp,
+                    )
+                    .await;
                 }
                 Ok(success(
                     json!({"id": id, "content": text, "burnAfterReading": paste.burn_after_reading}),

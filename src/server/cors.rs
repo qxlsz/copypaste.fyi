@@ -128,6 +128,8 @@ fn is_private_route(path: &str) -> bool {
             "/api/workspaces",
             "/api/stats",
             "/stats",
+            "/api/metrics",
+            "/metrics",
             "/api/collect",
             "/mcp",
         ]

@@ -89,7 +89,7 @@ pub struct PasteTimeLockInfo {
     pub not_after: Option<i64>,
 }
 
-#[derive(Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct StatsSummaryResponse {
     pub total_pastes: usize,
@@ -102,21 +102,21 @@ pub struct StatsSummaryResponse {
     pub created_by_day: Vec<DailyCountResponse>,
 }
 
-#[derive(Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct FormatUsageResponse {
     pub format: PasteFormat,
     pub count: usize,
 }
 
-#[derive(Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct EncryptionUsageResponse {
     pub algorithm: EncryptionAlgorithm,
     pub count: usize,
 }
 
-#[derive(Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DailyCountResponse {
     pub date: String,

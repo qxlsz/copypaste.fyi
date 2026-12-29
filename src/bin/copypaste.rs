@@ -26,9 +26,9 @@ enum Command {
     },
     /// Probe a running server (Docker HEALTHCHECK; exec form, no shell)
     Healthcheck {
-        /// Base URL of the copypaste server.
-        #[arg(long, env = HOST_ENV, default_value = DEFAULT_HOST)]
-        host: String,
+        /// Base URL of the copypaste server (defaults to COPYPASTE_HOST or ROCKET_PORT).
+        #[arg(long, env = HOST_ENV)]
+        host: Option<String>,
     },
     /// Submit text to a copypaste instance and print the resulting URL
     Send(SendArgs),
@@ -165,7 +165,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .block_on(handlers::launch())
         }
         Command::Healthcheck { host } => {
-            execute_healthcheck(&host)?;
+            let resolved = resolve_healthcheck_host(host);
+            execute_healthcheck(&resolved)?;
             Ok(())
         }
         Command::Clip { host } => {
@@ -342,6 +343,23 @@ fn validated_base_url(host: &str) -> io::Result<reqwest::Url> {
     let normalized_path = url.path().trim_end_matches('/').to_owned();
     url.set_path(&normalized_path);
     Ok(url)
+}
+
+fn resolve_healthcheck_host(explicit: Option<String>) -> String {
+    if let Some(host) = explicit
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+    {
+        return host;
+    }
+    if let Ok(port_raw) = std::env::var("ROCKET_PORT") {
+        if let Ok(port) = port_raw.trim().parse::<u16>() {
+            if port > 0 {
+                return format!("http://127.0.0.1:{port}");
+            }
+        }
+    }
+    DEFAULT_HOST.to_string()
 }
 
 fn execute_healthcheck(host: &str) -> io::Result<()> {

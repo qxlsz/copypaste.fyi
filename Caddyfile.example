@@ -1,0 +1,14 @@
+# Example Caddy reverse proxy for single-container copypaste self-hosting.
+# Replace paste.example.com with your domain, and set:
+#   COPYPASTE_ALLOWED_ORIGINS=https://paste.example.com
+#   COPYPASTE_TRUSTED_IP_HEADER=X-Forwarded-For
+
+paste.example.com {
+    encode zstd gzip
+
+    reverse_proxy 127.0.0.1:8080 {
+        # Keep SSE (/api/stats/stream) unbuffered for real-time operator telemetry.
+        flush_interval -1
+        header_up X-Forwarded-For {remote_host}
+    }
+}

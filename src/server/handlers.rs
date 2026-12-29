@@ -40,9 +40,14 @@ use super::blockchain::{
     default_anchor_relayer, infer_attestation_ref, infer_retention_class, manifest_hash,
     AnchorManifest, AnchorPayload, SharedAnchorRelayer,
 };
-use super::challenge::RequireCreateChallenge;
+use super::burst::{AdaptiveBurstDefense, BurstDecision, SharedBurstDefense};
+use super::challenge::{RequireCreateChallenge, SharedChallengeStore};
 use super::cors::{api_preflight, Cors};
 use super::crypto::{decrypt_content, encrypt_content, DecryptError};
+use super::embedded::{
+    embedded_view_css, resolve_asset, resolve_index_html, static_dir_override, EmbeddedAsset,
+    EmbeddedRootAsset,
+};
 use super::models::{
     AdminDeletePasteResponse, AdminPasteMetadataResponse, AnchorRequest, AnchorResponse, ApiError,
     ApiKeyInfo, AuthChallengeResponse, AuthLoginRequest, AuthLoginResponse, AuthLogoutResponse,
@@ -54,6 +59,9 @@ use super::models::{
     UserPasteListResponse, WebhookRequest, WorkspacePasteItem, WorkspacePasteListResponse,
 };
 use super::rate_limit::{CreateRateLimit, PasteRateLimiter, ReadRateLimit};
+use super::telemetry::{
+    DurableWindowTotals, SharedTelemetry, TelemetryFairing, TelemetrySnapshot, TelemetryStore,
+};
 
 struct ClientKey(String);
 
@@ -192,6 +200,27 @@ pub fn build_rocket(store: SharedPasteStore) -> Rocket<Build> {
     build_rocket_with_defaults(store, api_key_store)
 }
 
+/// Build Rocket with an explicit adaptive burst defense configuration (useful in tests).
+pub fn build_rocket_with_burst(
+    store: SharedPasteStore,
+    burst_defense: AdaptiveBurstDefense,
+) -> Rocket<Build> {
+    let api_key_store = api_key_store_from_env()
+        .unwrap_or_else(|error| panic!("failed to initialise configured API key store: {error}"));
+    build_rocket_with_components_and_burst(
+        store,
+        api_key_store,
+        PasteRateLimiter::from_env(),
+        StaticAuthTokens::from_env(),
+        FeaturePolicy::from_env(),
+        BlockedPasteIds::from_env(),
+        std::env::var("COPYPASTE_TRUSTED_IP_HEADER")
+            .ok()
+            .filter(|header| !header.is_empty()),
+        burst_defense,
+    )
+}
+
 fn api_key_store_from_env() -> Result<SharedApiKeyStore, ApiKeyStoreOpenError> {
     let store = match std::env::var_os("COPYPASTE_SQLITE_PATH") {
         // An explicitly configured path must open safely; never fall back.
@@ -229,10 +258,35 @@ fn build_rocket_with_components(
     blocked_paste_ids: BlockedPasteIds,
     trusted_ip_header: Option<String>,
 ) -> Rocket<Build> {
+    build_rocket_with_components_and_burst(
+        store,
+        api_key_store,
+        paste_rate_limiter,
+        static_auth_tokens,
+        feature_policy,
+        blocked_paste_ids,
+        trusted_ip_header,
+        AdaptiveBurstDefense::from_env(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_rocket_with_components_and_burst(
+    store: SharedPasteStore,
+    api_key_store: SharedApiKeyStore,
+    paste_rate_limiter: PasteRateLimiter,
+    static_auth_tokens: StaticAuthTokens,
+    feature_policy: FeaturePolicy,
+    blocked_paste_ids: BlockedPasteIds,
+    trusted_ip_header: Option<String>,
+    burst_defense: AdaptiveBurstDefense,
+) -> Rocket<Build> {
     let tor_config = TorConfig::from_env();
     let rate_limiter: SharedRateLimiter = std::sync::Arc::new(RateLimiter::new());
     let webhook_client = WebhookClient::new();
     let session_store: SharedSessionStore = std::sync::Arc::new(SessionStore::new());
+    let telemetry_store: SharedTelemetry = std::sync::Arc::new(TelemetryStore::new());
+    let burst_store: SharedBurstDefense = std::sync::Arc::new(burst_defense);
 
     // Merge onto Rocket's standard figment so ROCKET_ADDRESS / ROCKET_PORT /
     // Rocket.toml still apply — `.configure(Config { ..Default::default() })`
@@ -247,7 +301,7 @@ fn build_rocket_with_components(
         None => figment.merge(("ip_header", false)),
     };
 
-    rocket::custom(figment)
+    let rocket = rocket::custom(figment)
         .manage(store)
         .manage(default_anchor_relayer())
         .manage(tor_config)
@@ -262,7 +316,10 @@ fn build_rocket_with_components(
             super::challenge::ChallengeStore::from_env(),
         ))
         .manage(std::sync::Arc::new(super::traffic::TrafficStore::default()))
+        .manage(telemetry_store)
+        .manage(burst_store)
         .manage(paste_rate_limiter)
+        .attach(TelemetryFairing)
         .attach(Cors)
         .register("/", catchers![unauthorized_api])
         .mount(
@@ -293,6 +350,10 @@ fn build_rocket_with_components(
                 show_raw,
                 stats_summary_api,
                 stats_metrics_api,
+                stats_telemetry_api,
+                stats_stream_api,
+                prometheus_metrics_root,
+                prometheus_metrics_api,
                 traffic_api,
                 collect_api,
                 robots_txt,
@@ -307,6 +368,7 @@ fn build_rocket_with_components(
                 user_paste_list_api,
                 workspace_pastes_api,
                 health_api,
+                healthz_api,
                 health_detailed_api,
                 admin_create_key_api,
                 admin_list_keys_api,
@@ -321,10 +383,20 @@ fn build_rocket_with_components(
                 mcp::mcp_info,
                 mcp::mcp_manifest,
                 mcp::mcp_well_known,
+                embedded_assets,
+                embedded_root_asset,
+                static_view_css,
                 spa_fallback
             ],
-        )
-        .mount("/static", FileServer::from("static"))
+        );
+
+    if let Some(dir) = static_dir_override().filter(|d| d.is_dir()) {
+        rocket.mount("/static", FileServer::from(dir))
+    } else if std::path::Path::new("static").is_dir() {
+        rocket.mount("/static", FileServer::from("static"))
+    } else {
+        rocket
+    }
 }
 
 pub async fn launch() -> Result<(), Box<dyn std::error::Error>> {
@@ -481,6 +553,11 @@ async fn health_api() -> Json<HealthResponse> {
     Json(public_health_response())
 }
 
+#[get("/healthz")]
+async fn healthz_api() -> Json<HealthResponse> {
+    Json(public_health_response())
+}
+
 fn public_health_response() -> HealthResponse {
     HealthResponse {
         status: "ok".to_string(),
@@ -601,6 +678,284 @@ async fn stats_metrics_api(
     Ok(Json(summary))
 }
 
+async fn query_durable_windows(store: &SharedPasteStore) -> DurableWindowTotals {
+    let h1 = store
+        .query_metrics(60 * 60)
+        .await
+        .map(|s| s.totals)
+        .unwrap_or_default();
+    let h24 = store
+        .query_metrics(24 * 60 * 60)
+        .await
+        .map(|s| s.totals)
+        .unwrap_or_default();
+    let d7 = store
+        .query_metrics(7 * 24 * 60 * 60)
+        .await
+        .map(|s| s.totals)
+        .unwrap_or_default();
+    DurableWindowTotals { h1, h24, d7 }
+}
+
+async fn build_live_telemetry_snapshot(
+    store: &SharedPasteStore,
+    telemetry: &SharedTelemetry,
+    traffic: &super::traffic::SharedTraffic,
+) -> TelemetrySnapshot {
+    let stats = store.stats().await;
+    let windows = query_durable_windows(store).await;
+    let pageviews = traffic.snapshot().pageviews;
+    telemetry.build_snapshot(store.backend_name(), stats, pageviews, windows)
+}
+
+#[derive(rocket::Responder)]
+struct PrometheusMetricsResponse {
+    body: String,
+    content_type: rocket::http::Header<'static>,
+    cache_control: rocket::http::Header<'static>,
+    robots: rocket::http::Header<'static>,
+}
+
+async fn render_prometheus_response(
+    store: &SharedPasteStore,
+    telemetry: &SharedTelemetry,
+    traffic: &super::traffic::SharedTraffic,
+) -> PrometheusMetricsResponse {
+    let stats = store.stats().await;
+    let windows = query_durable_windows(store).await;
+    let pageviews = traffic.snapshot().pageviews;
+    let body = telemetry.render_prometheus(store.backend_name(), &stats, pageviews, &windows);
+    PrometheusMetricsResponse {
+        body,
+        content_type: rocket::http::Header::new(
+            "Content-Type",
+            "text/plain; version=0.0.4; charset=utf-8",
+        ),
+        cache_control: rocket::http::Header::new("Cache-Control", "private, no-store"),
+        robots: rocket::http::Header::new("X-Robots-Tag", "noindex, nofollow"),
+    }
+}
+
+#[get("/metrics")]
+async fn prometheus_metrics_root(
+    _rate: ReadRateLimit,
+    _stats: RequireStatsRead,
+    store: &State<SharedPasteStore>,
+    telemetry: &State<SharedTelemetry>,
+    traffic: &State<super::traffic::SharedTraffic>,
+) -> PrometheusMetricsResponse {
+    render_prometheus_response(store.inner(), telemetry.inner(), traffic.inner()).await
+}
+
+#[get("/api/metrics")]
+async fn prometheus_metrics_api(
+    _rate: ReadRateLimit,
+    _stats: RequireStatsRead,
+    store: &State<SharedPasteStore>,
+    telemetry: &State<SharedTelemetry>,
+    traffic: &State<super::traffic::SharedTraffic>,
+) -> PrometheusMetricsResponse {
+    render_prometheus_response(store.inner(), telemetry.inner(), traffic.inner()).await
+}
+
+#[get("/api/stats/telemetry")]
+async fn stats_telemetry_api(
+    _rate: ReadRateLimit,
+    _stats: RequireStatsRead,
+    store: &State<SharedPasteStore>,
+    telemetry: &State<SharedTelemetry>,
+    traffic: &State<super::traffic::SharedTraffic>,
+) -> Json<TelemetrySnapshot> {
+    Json(build_live_telemetry_snapshot(store.inner(), telemetry.inner(), traffic.inner()).await)
+}
+
+#[derive(rocket::Responder)]
+struct TelemetrySseResponse<S> {
+    stream: rocket::response::stream::EventStream<S>,
+    cache_control: rocket::http::Header<'static>,
+    robots: rocket::http::Header<'static>,
+    buffering: rocket::http::Header<'static>,
+}
+
+#[get("/api/stats/stream")]
+async fn stats_stream_api(
+    _rate: ReadRateLimit,
+    _stats: RequireStatsRead,
+    store: &State<SharedPasteStore>,
+    telemetry: &State<SharedTelemetry>,
+    traffic: &State<super::traffic::SharedTraffic>,
+    mut shutdown: rocket::Shutdown,
+) -> TelemetrySseResponse<
+    impl rocket::futures::Stream<Item = rocket::response::stream::Event> + 'static,
+> {
+    use rocket::response::stream::{Event, EventStream};
+    use tokio::sync::broadcast::error::RecvError;
+    use tokio::time::{Duration, MissedTickBehavior};
+
+    let store = std::sync::Arc::clone(store.inner());
+    let telemetry = std::sync::Arc::clone(telemetry.inner());
+    let traffic = std::sync::Arc::clone(traffic.inner());
+
+    let stream = EventStream! {
+        let mut rx = telemetry.subscribe();
+        let initial = build_live_telemetry_snapshot(&store, &telemetry, &traffic).await;
+        yield Event::json(&initial).event("snapshot");
+
+        let mut periodic = tokio::time::interval(Duration::from_secs(5));
+        periodic.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        periodic.tick().await;
+
+        let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
+        heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        heartbeat.tick().await;
+
+        loop {
+            tokio::select! {
+                _ = &mut shutdown => break,
+                res = rx.recv() => {
+                    match res {
+                        Ok(()) | Err(RecvError::Lagged(_)) => {
+                            tokio::select! {
+                                _ = &mut shutdown => break,
+                                _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+                            }
+                            while rx.try_recv().is_ok() {}
+                            let snap = build_live_telemetry_snapshot(&store, &telemetry, &traffic).await;
+                            yield Event::json(&snap).event("snapshot");
+                        }
+                        Err(RecvError::Closed) => break,
+                    }
+                }
+                _ = periodic.tick() => {
+                    let snap = build_live_telemetry_snapshot(&store, &telemetry, &traffic).await;
+                    yield Event::json(&snap).event("snapshot");
+                }
+                _ = heartbeat.tick() => {
+                    yield Event::comment("keepalive");
+                }
+            }
+        }
+    };
+
+    TelemetrySseResponse {
+        stream,
+        cache_control: rocket::http::Header::new("Cache-Control", "private, no-store"),
+        robots: rocket::http::Header::new("X-Robots-Tag", "noindex, nofollow"),
+        buffering: rocket::http::Header::new("X-Accel-Buffering", "no"),
+    }
+}
+
+async fn record_metric_event(
+    store: &SharedPasteStore,
+    telemetry: &SharedTelemetry,
+    event: MetricEventKind,
+    source: MetricSource,
+) {
+    store.record_metric(event, source).await;
+    telemetry.record_event(event, source);
+}
+
+struct ChallengeHeader(Option<String>);
+
+#[rocket::async_trait]
+impl<'r> FromRequest<'r> for ChallengeHeader {
+    type Error = ();
+
+    async fn from_request(req: &'r Request<'_>) -> Outcome<Self, Self::Error> {
+        Outcome::Success(Self(
+            req.headers()
+                .get_one("X-CopyPaste-Challenge")
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string),
+        ))
+    }
+}
+
+struct ApiErrorWithRetry {
+    status: Status,
+    body: Json<serde_json::Value>,
+    retry_after: Option<rocket::http::Header<'static>>,
+}
+
+impl<'r> rocket::response::Responder<'r, 'static> for ApiErrorWithRetry {
+    fn respond_to(self, req: &'r Request<'_>) -> rocket::response::Result<'static> {
+        let mut response = self.body.respond_to(req)?;
+        response.set_status(self.status);
+        if let Some(header) = self.retry_after {
+            response.set_header(header);
+        }
+        Ok(response)
+    }
+}
+
+impl From<(Status, Json<ApiError>)> for ApiErrorWithRetry {
+    fn from((status, err): (Status, Json<ApiError>)) -> Self {
+        Self {
+            status,
+            body: Json(serde_json::to_value(err.into_inner()).unwrap_or_default()),
+            retry_after: None,
+        }
+    }
+}
+
+struct PlainErrorWithRetry {
+    status: Status,
+    body: String,
+    retry_after: Option<rocket::http::Header<'static>>,
+}
+
+impl<'r> rocket::response::Responder<'r, 'static> for PlainErrorWithRetry {
+    fn respond_to(self, req: &'r Request<'_>) -> rocket::response::Result<'static> {
+        let mut response = self.body.respond_to(req)?;
+        response.set_status(self.status);
+        if let Some(header) = self.retry_after {
+            response.set_header(header);
+        }
+        Ok(response)
+    }
+}
+
+impl From<(Status, String)> for PlainErrorWithRetry {
+    fn from((status, body): (Status, String)) -> Self {
+        Self {
+            status,
+            body,
+            retry_after: None,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn check_adaptive_burst(
+    burst: &SharedBurstDefense,
+    challenges: &SharedChallengeStore,
+    store: &SharedPasteStore,
+    telemetry: &SharedTelemetry,
+    principal: &WritePrincipal,
+    client_ip: &str,
+    challenge_token: Option<&str>,
+    source: MetricSource,
+) -> Result<(), (u64, bool)> {
+    let challenge_satisfied = challenge_token
+        .filter(|_| !challenges.required())
+        .is_some_and(|token| challenges.consume(token));
+    match burst.check_write(principal, client_ip, challenge_satisfied) {
+        BurstDecision::Allow => Ok(()),
+        BurstDecision::Throttled {
+            retry_after_secs,
+            challenge_escalation,
+            ..
+        } => {
+            telemetry.record_burst_block(source);
+            store
+                .record_metric(MetricEventKind::DeniedRequest, source)
+                .await;
+            Err((retry_after_secs, challenge_escalation))
+        }
+    }
+}
+
 struct ClientMetricSource(MetricSource);
 
 #[rocket::async_trait]
@@ -674,6 +1029,7 @@ impl<'r> FromRequest<'r> for CollectMeta {
 async fn collect_api(
     _rate: ReadRateLimit,
     traffic: &State<super::traffic::SharedTraffic>,
+    telemetry: &State<SharedTelemetry>,
     body: Json<super::traffic::CollectBody>,
     meta: CollectMeta,
 ) {
@@ -687,6 +1043,7 @@ async fn collect_api(
     let country =
         super::traffic::classify_country(meta.country.as_deref(), body.language.as_deref());
     traffic.record(path, &referrer, device, os, &country);
+    telemetry.notify_update();
 }
 
 #[get("/robots.txt")]
@@ -1399,6 +1756,7 @@ impl<'r> FromRequest<'r> for ReadIntent {
 #[allow(clippy::too_many_arguments)] // Rocket request guards are handler parameters.
 async fn show_api(
     store: &State<SharedPasteStore>,
+    telemetry: &State<SharedTelemetry>,
     http: &State<WebhookClient>,
     features: &State<FeaturePolicy>,
     blocked: &State<BlockedPasteIds>,
@@ -1412,6 +1770,7 @@ async fn show_api(
 ) -> Result<Json<PasteViewResponse>, (Status, Json<ApiError>)> {
     show_api_core(
         store,
+        telemetry,
         http,
         features,
         blocked,
@@ -1429,6 +1788,7 @@ async fn show_api(
 #[allow(clippy::too_many_arguments)]
 async fn preview_api(
     store: &State<SharedPasteStore>,
+    telemetry: &State<SharedTelemetry>,
     http: &State<WebhookClient>,
     features: &State<FeaturePolicy>,
     blocked: &State<BlockedPasteIds>,
@@ -1440,6 +1800,7 @@ async fn preview_api(
 ) -> Result<Json<PasteViewResponse>, (Status, Json<ApiError>)> {
     show_api_core(
         store,
+        telemetry,
         http,
         features,
         blocked,
@@ -1457,6 +1818,7 @@ async fn preview_api(
 #[allow(clippy::too_many_arguments)]
 async fn read_api(
     store: &State<SharedPasteStore>,
+    telemetry: &State<SharedTelemetry>,
     http: &State<WebhookClient>,
     features: &State<FeaturePolicy>,
     blocked: &State<BlockedPasteIds>,
@@ -1468,6 +1830,7 @@ async fn read_api(
 ) -> Result<Json<PasteViewResponse>, (Status, Json<ApiError>)> {
     show_api_core(
         store,
+        telemetry,
         http,
         features,
         blocked,
@@ -1484,6 +1847,7 @@ async fn read_api(
 #[allow(clippy::too_many_arguments)]
 async fn show_api_core(
     store: &State<SharedPasteStore>,
+    telemetry: &State<SharedTelemetry>,
     http: &State<WebhookClient>,
     features: &State<FeaturePolicy>,
     blocked: &State<BlockedPasteIds>,
@@ -1495,9 +1859,13 @@ async fn show_api_core(
     source: MetricSource,
 ) -> Result<Json<PasteViewResponse>, (Status, Json<ApiError>)> {
     if request_or_canonical_blocked(blocked, store, &id).await {
-        store
-            .record_metric(MetricEventKind::DeniedRequest, source)
-            .await;
+        record_metric_event(
+            store.inner(),
+            telemetry.inner(),
+            MetricEventKind::DeniedRequest,
+            source,
+        )
+        .await;
         return Err(to_api_err(Status::NotFound, "Paste not found".to_string()));
     }
 
@@ -1587,9 +1955,13 @@ async fn show_api_core(
     let text = match decrypt_content(&paste.content, key.as_deref()) {
         Ok(text) => text,
         Err(DecryptError::MissingKey) => {
-            store
-                .record_metric(MetricEventKind::DeniedRequest, source)
-                .await;
+            record_metric_event(
+                store.inner(),
+                telemetry.inner(),
+                MetricEventKind::DeniedRequest,
+                source,
+            )
+            .await;
             return Err((
                 Status::Unauthorized,
                 Json(ApiError::new(
@@ -1599,9 +1971,13 @@ async fn show_api_core(
             ));
         }
         Err(DecryptError::InvalidKey) => {
-            store
-                .record_metric(MetricEventKind::DeniedRequest, source)
-                .await;
+            record_metric_event(
+                store.inner(),
+                telemetry.inner(),
+                MetricEventKind::DeniedRequest,
+                source,
+            )
+            .await;
             return Err((
                 Status::Forbidden,
                 Json(ApiError::new(
@@ -1623,7 +1999,13 @@ async fn show_api_core(
         let mut events_to_fire = Vec::new();
         match store.consume_paste(&id).await {
             Ok(Some(_)) => {
-                store.record_metric(MetricEventKind::BurnRead, source).await;
+                record_metric_event(
+                    store.inner(),
+                    telemetry.inner(),
+                    MetricEventKind::BurnRead,
+                    source,
+                )
+                .await;
                 if let Some(config) = webhook_config.clone() {
                     events_to_fire.push((config, WebhookEvent::Viewed));
                 }
@@ -1632,9 +2014,13 @@ async fn show_api_core(
                 }
             }
             Ok(None) => {
-                store
-                    .record_metric(MetricEventKind::DeniedRequest, source)
-                    .await;
+                record_metric_event(
+                    store.inner(),
+                    telemetry.inner(),
+                    MetricEventKind::DeniedRequest,
+                    source,
+                )
+                .await;
                 return Err(public_paste_absence());
             }
             Err(_) => {
@@ -1658,7 +2044,13 @@ async fn show_api_core(
             );
         }
     } else {
-        store.record_metric(MetricEventKind::Read, source).await;
+        record_metric_event(
+            store.inner(),
+            telemetry.inner(),
+            MetricEventKind::Read,
+            source,
+        )
+        .await;
     }
 
     let encryption = match &paste.content {
@@ -1715,17 +2107,49 @@ async fn create(
     _challenge: RequireCreateChallenge,
     auth: RequireWriteAuth,
     store: &State<SharedPasteStore>,
+    telemetry: &State<SharedTelemetry>,
+    burst: &State<SharedBurstDefense>,
+    challenges: &State<SharedChallengeStore>,
     features: &State<FeaturePolicy>,
     body: Json<CreatePasteRequest>,
     onion: OnionAccess,
+    client: ClientKey,
+    challenge_header: ChallengeHeader,
     metric_source: ClientMetricSource,
-) -> Result<String, (Status, String)> {
+) -> Result<String, PlainErrorWithRetry> {
+    if let Err((retry_after, _)) = check_adaptive_burst(
+        burst.inner(),
+        challenges.inner(),
+        store.inner(),
+        telemetry.inner(),
+        &auth.0,
+        &client.0,
+        challenge_header.0.as_deref(),
+        metric_source.0,
+    )
+    .await
+    {
+        return Err(PlainErrorWithRetry {
+            status: Status::TooManyRequests,
+            body: "Too many rapid requests. Slow down and retry.".to_string(),
+            retry_after: Some(rocket::http::Header::new(
+                "Retry-After",
+                retry_after.to_string(),
+            )),
+        });
+    }
     let mut body = body.into_inner();
     body.owner_pubkey_hash = authenticated_owner(&auth);
-    let created = create_paste_internal(store.inner(), body, &onion, features.inner()).await?;
-    store
-        .record_metric(MetricEventKind::Create, metric_source.0)
-        .await;
+    let created = create_paste_internal(store.inner(), body, &onion, features.inner())
+        .await
+        .map_err(PlainErrorWithRetry::from)?;
+    record_metric_event(
+        store.inner(),
+        telemetry.inner(),
+        MetricEventKind::Create,
+        metric_source.0,
+    )
+    .await;
     // Preserve the legacy server-rendered route for non-API clients. The JSON
     // API returns the React share route (`/p/{id}`).
     Ok(format!("/{}", created.id))
@@ -1754,21 +2178,58 @@ async fn create_api(
     _challenge: RequireCreateChallenge,
     auth: RequireWriteAuth,
     store: &State<SharedPasteStore>,
+    telemetry: &State<SharedTelemetry>,
+    burst: &State<SharedBurstDefense>,
+    challenges: &State<SharedChallengeStore>,
     features: &State<FeaturePolicy>,
     body: Result<Json<CreatePasteRequest>, rocket::serde::json::Error<'_>>,
     onion: OnionAccess,
+    client: ClientKey,
+    challenge_header: ChallengeHeader,
     metric_source: ClientMetricSource,
-) -> Result<Json<CreatePasteResponse>, (Status, Json<ApiError>)> {
+) -> Result<Json<CreatePasteResponse>, ApiErrorWithRetry> {
+    if let Err((retry_after, challenge_required)) = check_adaptive_burst(
+        burst.inner(),
+        challenges.inner(),
+        store.inner(),
+        telemetry.inner(),
+        &auth.0,
+        &client.0,
+        challenge_header.0.as_deref(),
+        metric_source.0,
+    )
+    .await
+    {
+        return Err(ApiErrorWithRetry {
+            status: Status::TooManyRequests,
+            body: Json(serde_json::json!({
+                "code": "burst_throttled",
+                "message": "Too many rapid requests. Slow down and retry.",
+                "retryAfterSeconds": retry_after,
+                "challengeRequired": challenge_required,
+            })),
+            retry_after: Some(rocket::http::Header::new(
+                "Retry-After",
+                retry_after.to_string(),
+            )),
+        });
+    }
+
     let body = match body {
         Ok(json) => json,
         Err(_) => {
-            store
-                .record_metric(MetricEventKind::DeniedRequest, metric_source.0)
-                .await;
+            record_metric_event(
+                store.inner(),
+                telemetry.inner(),
+                MetricEventKind::DeniedRequest,
+                metric_source.0,
+            )
+            .await;
             return Err((
                 Status::BadRequest,
                 Json(ApiError::new("invalid_request", "Invalid JSON request")),
-            ));
+            )
+                .into());
         }
     };
 
@@ -1779,10 +2240,14 @@ async fn create_api(
 
     let created = create_paste_internal(store.inner(), body, &onion, features.inner())
         .await
-        .map_err(|(s, msg)| to_api_err(s, msg))?;
-    store
-        .record_metric(MetricEventKind::Create, metric_source.0)
-        .await;
+        .map_err(|(s, msg)| ApiErrorWithRetry::from(to_api_err(s, msg)))?;
+    record_metric_event(
+        store.inner(),
+        telemetry.inner(),
+        MetricEventKind::Create,
+        metric_source.0,
+    )
+    .await;
     Ok(Json(created))
 }
 
@@ -1813,6 +2278,7 @@ fn authenticated_owner(auth: &RequireWriteAuth) -> Option<String> {
 #[allow(clippy::too_many_arguments)] // Rocket request guards are handler parameters.
 async fn show_share(
     store: &State<SharedPasteStore>,
+    telemetry: &State<SharedTelemetry>,
     http: &State<WebhookClient>,
     features: &State<FeaturePolicy>,
     blocked: &State<BlockedPasteIds>,
@@ -1824,6 +2290,7 @@ async fn show_share(
 ) -> Result<(Status, content::RawHtml<String>), Status> {
     show_html_core(
         store,
+        telemetry,
         http,
         features,
         blocked,
@@ -1866,6 +2333,7 @@ impl ReadForm {
 #[allow(clippy::too_many_arguments)] // Rocket request guards are handler parameters.
 async fn show_share_post(
     store: &State<SharedPasteStore>,
+    telemetry: &State<SharedTelemetry>,
     http: &State<WebhookClient>,
     features: &State<FeaturePolicy>,
     blocked: &State<BlockedPasteIds>,
@@ -1878,6 +2346,7 @@ async fn show_share_post(
     let intent = form.intent();
     show_html_core(
         store,
+        telemetry,
         http,
         features,
         blocked,
@@ -1891,10 +2360,11 @@ async fn show_share_post(
 }
 
 /// Legacy server-rendered path retained for existing links and CLI clients.
-#[get("/<id>?<query..>")]
+#[get("/<id>?<query..>", rank = 50)]
 #[allow(clippy::too_many_arguments)] // Rocket request guards are handler parameters.
 async fn show(
     store: &State<SharedPasteStore>,
+    telemetry: &State<SharedTelemetry>,
     http: &State<WebhookClient>,
     features: &State<FeaturePolicy>,
     blocked: &State<BlockedPasteIds>,
@@ -1906,6 +2376,7 @@ async fn show(
 ) -> Result<(Status, content::RawHtml<String>), Status> {
     show_html_core(
         store,
+        telemetry,
         http,
         features,
         blocked,
@@ -1922,6 +2393,7 @@ async fn show(
 #[allow(clippy::too_many_arguments)] // Rocket request guards are handler parameters.
 async fn show_post(
     store: &State<SharedPasteStore>,
+    telemetry: &State<SharedTelemetry>,
     http: &State<WebhookClient>,
     features: &State<FeaturePolicy>,
     blocked: &State<BlockedPasteIds>,
@@ -1934,6 +2406,7 @@ async fn show_post(
     let intent = form.intent();
     show_html_core(
         store,
+        telemetry,
         http,
         features,
         blocked,
@@ -1949,6 +2422,7 @@ async fn show_post(
 #[allow(clippy::too_many_arguments)] // Shared policy core keeps both HTML routes identical.
 async fn show_html_core(
     store: &State<SharedPasteStore>,
+    telemetry: &State<SharedTelemetry>,
     http: &State<WebhookClient>,
     features: &State<FeaturePolicy>,
     blocked: &State<BlockedPasteIds>,
@@ -2013,9 +2487,13 @@ async fn show_html_core(
                     if paste.burn_after_reading {
                         match store.consume_paste(&id).await {
                             Ok(Some(_)) => {
-                                store
-                                    .record_metric(MetricEventKind::BurnRead, MetricSource::Web)
-                                    .await;
+                                record_metric_event(
+                                    store.inner(),
+                                    telemetry.inner(),
+                                    MetricEventKind::BurnRead,
+                                    MetricSource::Web,
+                                )
+                                .await;
                                 if let Some(config) = webhook_config.clone() {
                                     events_to_fire.push((config.clone(), WebhookEvent::Viewed));
                                 }
@@ -2024,12 +2502,13 @@ async fn show_html_core(
                                 }
                             }
                             Ok(None) => {
-                                store
-                                    .record_metric(
-                                        MetricEventKind::DeniedRequest,
-                                        MetricSource::Web,
-                                    )
-                                    .await;
+                                record_metric_event(
+                                    store.inner(),
+                                    telemetry.inner(),
+                                    MetricEventKind::DeniedRequest,
+                                    MetricSource::Web,
+                                )
+                                .await;
                                 return Err(Status::NotFound);
                             }
                             Err(_) => {
@@ -2038,9 +2517,13 @@ async fn show_html_core(
                             }
                         }
                     } else {
-                        store
-                            .record_metric(MetricEventKind::Read, MetricSource::Web)
-                            .await;
+                        record_metric_event(
+                            store.inner(),
+                            telemetry.inner(),
+                            MetricEventKind::Read,
+                            MetricSource::Web,
+                        )
+                        .await;
                     }
 
                     for (config, event) in events_to_fire {
@@ -2103,6 +2586,7 @@ async fn show_html_core(
 #[allow(clippy::too_many_arguments)] // Rocket request guards are handler parameters.
 async fn show_raw(
     store: &State<SharedPasteStore>,
+    telemetry: &State<SharedTelemetry>,
     http: &State<WebhookClient>,
     features: &State<FeaturePolicy>,
     blocked: &State<BlockedPasteIds>,
@@ -2156,9 +2640,13 @@ async fn show_raw(
                             .flatten();
                         match store.consume_paste(&id).await {
                             Ok(Some(_)) => {
-                                store
-                                    .record_metric(MetricEventKind::BurnRead, MetricSource::Cli)
-                                    .await;
+                                record_metric_event(
+                                    store.inner(),
+                                    telemetry.inner(),
+                                    MetricEventKind::BurnRead,
+                                    MetricSource::Cli,
+                                )
+                                .await;
                                 if let Some(config) = webhook_config.clone() {
                                     trigger_webhook(
                                         http.inner().0.clone(),
@@ -2179,12 +2667,13 @@ async fn show_raw(
                                 }
                             }
                             Ok(None) => {
-                                store
-                                    .record_metric(
-                                        MetricEventKind::DeniedRequest,
-                                        MetricSource::Cli,
-                                    )
-                                    .await;
+                                record_metric_event(
+                                    store.inner(),
+                                    telemetry.inner(),
+                                    MetricEventKind::DeniedRequest,
+                                    MetricSource::Cli,
+                                )
+                                .await;
                                 return Err(Status::NotFound);
                             }
                             Err(_) => {
@@ -2193,9 +2682,13 @@ async fn show_raw(
                             }
                         }
                     } else {
-                        store
-                            .record_metric(MetricEventKind::Read, MetricSource::Cli)
-                            .await;
+                        record_metric_event(
+                            store.inner(),
+                            telemetry.inner(),
+                            MetricEventKind::Read,
+                            MetricSource::Cli,
+                        )
+                        .await;
                     }
 
                     Ok(content::RawText(text))
@@ -2642,19 +3135,52 @@ async fn create_paste_internal(
 }
 
 #[post("/api/pastes/<id>/alias")]
+#[allow(clippy::too_many_arguments)]
 async fn create_alias_api(
     _rate: CreateRateLimit,
-    _auth: RequireWriteAuth,
+    auth: RequireWriteAuth,
     store: &State<SharedPasteStore>,
+    telemetry: &State<SharedTelemetry>,
+    burst: &State<SharedBurstDefense>,
+    challenges: &State<SharedChallengeStore>,
     blocked: &State<BlockedPasteIds>,
+    client: ClientKey,
+    challenge_header: ChallengeHeader,
+    metric_source: ClientMetricSource,
     id: &str,
-) -> Result<Json<CreatePasteResponse>, (Status, Json<ApiError>)> {
+) -> Result<Json<CreatePasteResponse>, ApiErrorWithRetry> {
+    if let Err((retry_after, challenge_required)) = check_adaptive_burst(
+        burst.inner(),
+        challenges.inner(),
+        store.inner(),
+        telemetry.inner(),
+        &auth.0,
+        &client.0,
+        challenge_header.0.as_deref(),
+        metric_source.0,
+    )
+    .await
+    {
+        return Err(ApiErrorWithRetry {
+            status: Status::TooManyRequests,
+            body: Json(serde_json::json!({
+                "code": "burst_throttled",
+                "message": "Too many rapid requests. Slow down and retry.",
+                "retryAfterSeconds": retry_after,
+                "challengeRequired": challenge_required,
+            })),
+            retry_after: Some(rocket::http::Header::new(
+                "Retry-After",
+                retry_after.to_string(),
+            )),
+        });
+    }
     if !is_valid_paste_id(id) || request_or_canonical_blocked(blocked, store, id).await {
-        return Err(public_paste_absence());
+        return Err(public_paste_absence().into());
     }
     match store.get_paste(id).await {
         Ok(_) => {}
-        Err(_) => return Err(public_paste_absence()),
+        Err(_) => return Err(public_paste_absence().into()),
     }
     let related = store.resolve_related_ids(id).await;
     let root = related.first().cloned().unwrap_or_else(|| id.to_string());
@@ -2671,7 +3197,7 @@ async fn create_alias_api(
                 "Paste storage is temporarily unavailable",
             ),
         };
-        (status, Json(ApiError::new(code, message)))
+        ApiErrorWithRetry::from((status, Json(ApiError::new(code, message))))
     })?;
     let path = format!("/p/{alias}");
     Ok(Json(CreatePasteResponse {
@@ -3187,7 +3713,7 @@ async fn admin_delete_paste_api(
 
 #[get("/")]
 async fn index() -> content::RawHtml<String> {
-    content::RawHtml(include_str!("../../static/index.html").to_string())
+    content::RawHtml(resolve_index_html())
 }
 
 // Keep direct self-host navigation out of the legacy /<id> reader.
@@ -3198,12 +3724,28 @@ async fn stats_page() -> content::RawHtml<String> {
 
 #[get("/about")]
 async fn about() -> content::RawHtml<String> {
-    content::RawHtml(include_str!("../../static/index.html").to_string())
+    content::RawHtml(resolve_index_html())
+}
+
+#[get("/assets/<path..>")]
+async fn embedded_assets(path: PathBuf) -> Option<EmbeddedAsset> {
+    let rel = format!("assets/{}", path.to_string_lossy());
+    resolve_asset(&rel)
+}
+
+#[get("/<asset>", rank = 40)]
+async fn embedded_root_asset(asset: EmbeddedRootAsset) -> EmbeddedAsset {
+    asset.0
+}
+
+#[get("/static/view.css", rank = 20)]
+async fn static_view_css() -> EmbeddedAsset {
+    embedded_view_css()
 }
 
 #[get("/<_path..>", rank = 100)]
 async fn spa_fallback(_path: PathBuf) -> content::RawHtml<String> {
-    content::RawHtml(include_str!("../../static/index.html").to_string())
+    content::RawHtml(resolve_index_html())
 }
 
 #[cfg(test)]

@@ -371,6 +371,10 @@ pub trait PasteStore: Send + Sync + 'static {
     async fn purge_expired(&self) -> Result<usize, PersistenceError> {
         Ok(0)
     }
+    /// Coarse active storage backend identifier (`memory`, `sqlite`, or `redis`).
+    fn backend_name(&self) -> &'static str {
+        "memory"
+    }
 }
 
 #[async_trait]
@@ -983,6 +987,14 @@ impl PasteStore for MemoryPasteStore {
             by_source,
             buckets,
         })
+    }
+
+    fn backend_name(&self) -> &'static str {
+        if self.persistence.is_some() {
+            "redis"
+        } else {
+            "memory"
+        }
     }
 
     async fn purge_expired(&self) -> Result<usize, PersistenceError> {

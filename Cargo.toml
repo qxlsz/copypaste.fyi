@@ -21,6 +21,10 @@ exclude = [
 ]
 autobins = false
 
+[features]
+default = []
+embedded-frontend = []
+
 [dependencies]
 ammonia = "4.2"
 async-trait = "0.1"
