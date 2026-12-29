@@ -4,11 +4,11 @@ import { useNavigate, useLocation } from "react-router-dom";
 import { useMutation } from "@tanstack/react-query";
 import { toast } from "sonner";
 import {
-  Bot,
+  Braces,
   Clipboard,
   FileUp,
   Clock3,
-  CodeXml,
+  SlidersHorizontal,
   KeyRound,
   ArrowUpRight,
   Check,
@@ -27,7 +27,6 @@ import { ApiError, createPaste, createPasteAlias } from "../api/client";
 import type { CreatePastePayload, EncryptionAlgorithm, PasteFormat } from "../api/types";
 import { MonacoEditor } from "../components/editor/MonacoEditor";
 import AgentWorkspace from "../components/AgentWorkspace";
-import { TransferSheet } from "../components/TransferSheet";
 import { AgentHandoff } from "../components/AgentHandoff";
 import { useHotkeys } from "../hooks/useHotkeys";
 import {
@@ -572,7 +571,7 @@ export const PasteFormPage = () => {
     >
       {shareLink ? (
         <section
-          className="flex min-h-0 flex-1 flex-col items-center overflow-y-auto px-4 py-6 pb-[max(1.5rem,env(safe-area-inset-bottom))] sm:px-5 sm:py-10"
+          className="flex min-h-0 flex-1 flex-col items-center overflow-y-auto py-6 pb-[max(1.5rem,env(safe-area-inset-bottom))] sm:px-5 sm:py-10"
           aria-label="Paste created"
         >
           <div className="result my-auto w-full max-w-2xl space-y-4">
@@ -584,7 +583,7 @@ export const PasteFormPage = () => {
               <h1
                 tabIndex={-1}
                 ref={resultHeading}
-                className="text-3xl font-semibold tracking-tight outline-none"
+                className="text-2xl font-semibold tracking-tight outline-none"
               >
                 {agentMode ? "Agent receipt ready" : "Your link is ready"}
               </h1>
@@ -755,96 +754,9 @@ export const PasteFormPage = () => {
         </section>
       ) : (
         <>
-          <div className="workspace-heading">
-            <h1>New paste</h1>
-            <div className="delivery" role="group" aria-label="Share as">
-              <button
-                type="button"
-                className="tool"
-                title="Share a link with people"
-                aria-pressed={!agentMode}
-                disabled={mutation.isPending}
-                onClick={() => {
-                  if (agentMode) {
-                    setOptionsOpen(true);
-                    setAgentMode(false);
-                  }
-                }}
-              >
-                <Link2 /> Link
-              </button>
-              <button
-                type="button"
-                className="tool"
-                title="Create a private JSON receipt for a trusted agent"
-                aria-pressed={agentMode}
-                disabled={mutation.isPending}
-                onClick={composeForAgent}
-              >
-                <Bot /> AI agent
-              </button>
-            </div>
-          </div>
-          {agentMode && (
-            <p className="agent-note" role="status">
-              The server encrypts your paste. Get link creates a private JSON receipt with the key
-              for a trusted agent.
-            </p>
-          )}
+          <h1 className="sr-only">New paste</h1>
           <fieldset className="sheet" disabled={mutation.isPending}>
             <legend className="sr-only">Paste content and sharing options</legend>
-            <div className="toolbar">
-              <CodeXml className="hidden text-accent sm:block" size={20} />
-              <DockSelect
-                id="format"
-                label="Format"
-                value={format}
-                onChange={(value) => {
-                  setAutoFormat(value === "auto");
-                  setFormat(value === "auto" ? "plain_text" : (value as PasteFormat));
-                }}
-              >
-                <option value="auto">Detect automatically</option>
-                {formatOptions.map((option) => (
-                  <option key={option.value} value={option.value}>
-                    {option.label}
-                  </option>
-                ))}
-              </DockSelect>
-              {autoFormat && (
-                <span className="hidden text-xs text-muted-foreground sm:inline">Auto</span>
-              )}
-              <button
-                type="button"
-                className="tool ml-auto"
-                disabled={reading}
-                onClick={() => fileInputRef.current?.click()}
-              >
-                <FileUp />
-                Open file
-              </button>
-              <button
-                type="button"
-                disabled={reading}
-                onClick={() => void importText()}
-                className="tool"
-              >
-                <Clipboard />
-                Paste
-              </button>
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept={textFileAccept}
-                className="hidden"
-                aria-label="Choose text file"
-                onChange={(event) => {
-                  const file = event.target.files?.[0];
-                  event.target.value = "";
-                  if (file) void importText(file);
-                }}
-              />
-            </div>
             <label className="sr-only" htmlFor="content">
               Content
             </label>
@@ -902,7 +814,7 @@ export const PasteFormPage = () => {
                 height="100%"
                 className="absolute inset-0 h-full min-h-0 w-full"
               />
-              {!content && !isDragging && <TransferSheet />}
+
               {isDragging ? (
                 <p className="pointer-events-none absolute inset-0 flex items-center justify-center text-sm text-muted-foreground">
                   Drop a text file to replace this paste
@@ -921,10 +833,16 @@ export const PasteFormPage = () => {
               {stats.bytes > MAX_PASTE_BYTES * 0.9 && (
                 <span className="text-danger">{Math.ceil(stats.bytes / 1024)} / 1024 KiB</span>
               )}
-              <span className="ml-auto hidden md:block">
-                Unlisted ·{" "}
-                {requiresKey ? "Server-side encryption" : "Anyone with the link can read"}
-              </span>
+              {agentMode ? (
+                <span className="agent-note" role="status">
+                  Server-side encryption · The private receipt includes the key.
+                </span>
+              ) : (
+                <span className="ml-auto hidden md:block">
+                  Unlisted ·{" "}
+                  {requiresKey ? "Server-side encryption" : "Anyone with the link can read"}
+                </span>
+              )}
             </div>
             <div className={optionsOpen ? "settings expanded" : "settings"}>
               {(showWriteToken || writeCredential) && (
@@ -1009,10 +927,79 @@ export const PasteFormPage = () => {
             )}
             {burnAfterReading && (
               <p className="issue text-warning">
-                Burn tries to delete after one read, including link previews.
+                Link previews can use up the only read. Deletion isn’t guaranteed.
               </p>
             )}
             <div className="dock">
+              <div className="imports">
+                <DockSelect
+                  id="format"
+                  label="Format"
+                  value={format}
+                  onChange={(value) => {
+                    setAutoFormat(value === "auto");
+                    setFormat(value === "auto" ? "plain_text" : (value as PasteFormat));
+                  }}
+                >
+                  <option value="auto">Detect automatically</option>
+                  {formatOptions.map((option) => (
+                    <option key={option.value} value={option.value}>
+                      {option.label}
+                    </option>
+                  ))}
+                </DockSelect>
+                {autoFormat && <span className="auto-label">Auto</span>}
+                <button
+                  type="button"
+                  className="tool"
+                  title="Open file"
+                  aria-label="Open file"
+                  disabled={reading}
+                  onClick={() => fileInputRef.current?.click()}
+                >
+                  <FileUp />
+                </button>
+                <button
+                  type="button"
+                  disabled={reading}
+                  title="Paste from clipboard"
+                  aria-label="Paste"
+                  onClick={() => void importText()}
+                  className="tool"
+                >
+                  <Clipboard />
+                </button>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept={textFileAccept}
+                  className="hidden"
+                  aria-label="Choose text file"
+                  onChange={(event) => {
+                    const file = event.target.files?.[0];
+                    event.target.value = "";
+                    if (file) void importText(file);
+                  }}
+                />
+                <button
+                  className="tool"
+                  type="button"
+                  aria-pressed={agentMode}
+                  title={
+                    agentMode
+                      ? "Return to link sharing and keep encryption on"
+                      : "Create a private JSON receipt for a trusted agent"
+                  }
+                  onClick={() => {
+                    if (agentMode) {
+                      setOptionsOpen(true);
+                      setAgentMode(false);
+                    } else composeForAgent();
+                  }}
+                >
+                  <Braces /> AI agent
+                </button>
+              </div>
               <button
                 type="button"
                 className="options-toggle"
@@ -1020,20 +1007,18 @@ export const PasteFormPage = () => {
                 aria-controls="paste-options"
                 onClick={() => setOptionsOpen(!optionsOpen)}
               >
-                <Clock3 size={16} />{" "}
-                {retentionOptions
-                  .find((item) => item.value === retentionMinutes)
-                  ?.label.replace(" (default)", "")}
-                <span>
-                  {burnAfterReading ? "· Burn" : ""} {requiresKey ? "· Encrypted" : "· Unencrypted"}
+                <SlidersHorizontal size={16} /> Options{" "}
+                <span className="summary">
+                  {retentionOptions
+                    .find((item) => item.value === retentionMinutes)
+                    ?.label.replace(" (default)", "")}
+                  {burnAfterReading ? " · Burn" : ""} · {requiresKey ? "Encrypted" : "Unencrypted"}
                 </span>
-                <span className="ml-auto font-semibold">Options</span>
                 <ChevronDown size={16} />
               </button>
               <div id="paste-options" className={optionsOpen ? "options expanded" : "options"}>
                 <div className="expiry">
                   <Clock3 size={17} />
-                  <span>Expires in</span>
                   <DockSelect
                     id="retention"
                     label="Expires in"
@@ -1055,8 +1040,9 @@ export const PasteFormPage = () => {
                   onClick={() => setBurnAfterReading(!burnAfterReading)}
                 >
                   <Flame />
-                  Burn after reading
-                  <span className="indicator" />
+                  <span>
+                    Burn<span className="sr-only"> after reading</span>
+                  </span>
                 </button>
                 <button
                   className="tool"
@@ -1070,7 +1056,6 @@ export const PasteFormPage = () => {
                 >
                   <Lock />
                   Encrypt
-                  <span className="indicator" />
                 </button>
               </div>
               <button
@@ -1081,7 +1066,6 @@ export const PasteFormPage = () => {
                 aria-keyshortcuts="Meta+Enter Control+Enter"
                 title="Get link (⌘ Enter or Ctrl Enter)"
               >
-                <Link2 />
                 {mutation.isPending ? "Creating…" : "Get link"}
                 <kbd aria-hidden="true">
                   {/Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl"} ↵

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Bot, CodeXml, Copy, Download, ExternalLink, GitFork, Share2 } from "lucide-react";
+import { Braces, Copy, Download, ExternalLink, GitFork, Share2 } from "lucide-react";
 import { toast } from "sonner";
 
 import { ApiError, fetchPaste, rawPasteUrl } from "../api/client";
@@ -431,7 +431,6 @@ function Reader() {
 
         <footer className="reader-tools">
           <div className="toolbar flex-wrap text-muted-foreground">
-            <CodeXml className="text-accent" size={20} />
             <span className="text-text">{formatLabel(data.format)}</span>
             {data.expiresAt ? (
               <>
@@ -505,7 +504,7 @@ function Reader() {
                 aria-expanded={showAgent}
                 onClick={() => setShowAgent(!showAgent)}
               >
-                <Bot />
+                <Braces />
                 AI agent
               </button>
             )}

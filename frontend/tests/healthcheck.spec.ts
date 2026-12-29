@@ -274,3 +274,60 @@ for (const viewport of [
     });
   });
 }
+
+test("phone keyboard leaves Get link and active privacy settings visible", async ({
+  page,
+}) => {
+  for (const width of [390, 320]) {
+    await page.setViewportSize({ width, height: 844 });
+    await page.goto("/");
+    const editor = page.getByPlaceholder(/Type here/);
+    await editor.fill("private draft");
+    const options = page.getByRole("button", { name: /Options/ });
+    const summary = options.locator(".summary");
+    await expect(summary).toHaveText("1 day · Unencrypted");
+    await options.click();
+    await page.getByLabel("Expires in", { exact: true }).selectOption("10");
+    const burn = page.getByRole("switch", { name: "Burn after reading" });
+    await burn.click();
+    await expect(
+      page.getByText(/Link previews can use up the only read/),
+    ).toBeVisible();
+    await expect(summary).toHaveText("10 minutes · Burn · Unencrypted");
+    const action = page.getByRole("button", { name: "Get link", exact: true });
+    const checkRow = async () => {
+      const status = await summary.boundingBox();
+      const submit = await action.boundingBox();
+      expect(status!.x + status!.width).toBeLessThanOrEqual(submit!.x);
+      expect(status!.y + status!.height).toBeLessThanOrEqual(
+        submit!.y + submit!.height,
+      );
+      expect(status!.y).toBeGreaterThanOrEqual(submit!.y);
+      expect(
+        await summary.evaluate((el) => el.scrollWidth <= el.clientWidth),
+      ).toBe(true);
+    };
+    await checkRow();
+    await burn.click();
+    await page.getByRole("button", { name: "Encrypt", exact: true }).click();
+    await expect(summary).toHaveText("10 minutes · Encrypted");
+    await burn.click();
+    await editor.focus();
+    await page.evaluate(() => {
+      Object.defineProperty(window.visualViewport, "height", { value: 370 });
+      window.visualViewport?.dispatchEvent(new Event("resize"));
+    });
+    await expect(summary).toHaveText("10 minutes · Burn · Encrypted");
+    await checkRow();
+    for (const control of [options, action]) {
+      const bounds = await control.evaluate((el) =>
+        el.getBoundingClientRect().toJSON(),
+      );
+      expect(bounds.left).toBeGreaterThanOrEqual(0);
+      expect(bounds.right).toBeLessThanOrEqual(width);
+      expect(bounds.top).toBeGreaterThanOrEqual(0);
+      expect(bounds.bottom).toBeLessThanOrEqual(370);
+      expect(bounds.height).toBeGreaterThanOrEqual(44);
+    }
+  }
+});
