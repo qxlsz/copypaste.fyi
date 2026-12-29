@@ -481,6 +481,7 @@ mod tests {
             owner_pubkey_hash: Some("owner_hash".to_string()),
             access_count: 3,
             workspace: None,
+            ..Default::default()
         }
     }
 

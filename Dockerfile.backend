@@ -101,10 +101,12 @@ else\n\
 fi\n\
 ' > /usr/local/bin/start-services.sh && chmod +x /usr/local/bin/start-services.sh
 
-# Create non-root user and fix ownership
+# Create non-root user, private durable data mount directory, and fix ownership
 RUN groupadd --system --gid 1001 copypaste && \
     useradd --system --uid 1001 --gid copypaste --no-create-home copypaste && \
-    chown -R copypaste:copypaste /app
+    mkdir -p /data && \
+    chown -R copypaste:copypaste /app /data && \
+    chmod 0700 /data
 
 # Expose GIT_COMMIT as an OCI label rather than runtime ENV
 ARG GIT_COMMIT

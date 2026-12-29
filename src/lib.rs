@@ -12,8 +12,14 @@ use tokio::sync::{Mutex as AsyncMutex, RwLock};
 use utoipa::ToSchema;
 
 pub mod server;
+pub mod storage;
 
 use crate::server::redis::RedisPersistenceAdapter;
+pub use crate::storage::{
+    floor_to_minute, hash_revoke_token, verify_revoke_token_hash, AggregateMetricBucket,
+    AggregateMetricTotals, AggregateMetricsSummary, MetricEventKind, MetricSource,
+    SqlitePasteStore, SqliteStoreConfig, SqliteStoreError, SqliteSynchronous,
+};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default, Hash, ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -196,6 +202,19 @@ pub struct PasteMetadata {
     pub access_count: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
+    /// Optional SHA-256 hex digest of a sender revocation receipt token.
+    /// Never contains the plaintext token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoke_token_hash: Option<String>,
+    /// Forward-compatible marker for client-side/zero-knowledge opaque envelopes.
+    #[serde(default, skip_serializing_if = "crate::bool_is_false")]
+    pub is_zero_knowledge: bool,
+    /// Optional semantic or MIME content type hint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+    /// Coarse client surface label (e.g. "web", "mcp", "cli", "api").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_kind: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, ToSchema)]
@@ -316,6 +335,42 @@ pub trait PasteStore: Send + Sync + 'static {
     /// Checking only the request id lets a short alias survive a canonical
     /// blocklist entry, and the reverse.
     async fn resolve_related_ids(&self, id: &str) -> Vec<String>;
+    /// Atomically consume a one-time paste (single-consumer read+delete).
+    /// Returns `Ok(Some(paste))` to at most one caller and `Ok(None)` to all
+    /// concurrent losers or if the paste is missing/expired.
+    async fn consume_paste(&self, id: &str) -> Result<Option<StoredPaste>, PersistenceError> {
+        let paste = match self.get_paste(id).await {
+            Ok(paste) => paste,
+            Err(PasteError::NotFound(_) | PasteError::Expired(_)) => return Ok(None),
+            Err(PasteError::Persistence(err)) => return Err(err),
+        };
+        if self.delete_paste(id).await? {
+            Ok(Some(paste))
+        } else {
+            Ok(None)
+        }
+    }
+    /// Atomically delete a paste if its stored `revoke_token_hash` matches the
+    /// SHA-256 digest of `revoke_token` in constant time.
+    async fn revoke_paste(&self, _id: &str, _revoke_token: &str) -> Result<bool, PersistenceError> {
+        Ok(false)
+    }
+    /// Record a coarse privacy-preserving aggregate metric event (no IPs, no paste IDs, no content).
+    async fn record_metric(&self, _event: MetricEventKind, _source: MetricSource) {}
+    /// Query minute-bucketed aggregate metrics over the requested window in seconds.
+    async fn query_metrics(
+        &self,
+        window_seconds: i64,
+    ) -> Result<AggregateMetricsSummary, PersistenceError> {
+        Ok(AggregateMetricsSummary {
+            window_seconds: window_seconds.clamp(60, 30 * 24 * 60 * 60),
+            ..Default::default()
+        })
+    }
+    /// Purge expired pastes and return the number of rows removed.
+    async fn purge_expired(&self) -> Result<usize, PersistenceError> {
+        Ok(0)
+    }
 }
 
 #[async_trait]
@@ -323,6 +378,15 @@ pub trait PersistenceAdapter: Send + Sync + 'static {
     async fn save(&self, id: &str, paste: &StoredPaste) -> Result<(), PersistenceError>;
     async fn load(&self, id: &str) -> Result<Option<StoredPaste>, PersistenceError>;
     async fn delete(&self, id: &str) -> Result<(), PersistenceError>;
+    /// Atomically read and delete a paste key so concurrent consumers across
+    /// processes or machines cannot both obtain a burn-after-read record.
+    async fn consume(&self, id: &str) -> Result<Option<StoredPaste>, PersistenceError> {
+        let loaded = self.load(id).await?;
+        if loaded.is_some() {
+            self.delete(id).await?;
+        }
+        Ok(loaded)
+    }
 }
 
 pub struct NoopPersistence;
@@ -365,6 +429,7 @@ pub struct MemoryPasteStore {
     aliases: RwLock<HashMap<String, String>>,
     persistence: Option<Arc<dyn PersistenceAdapter>>,
     stats_cache: Mutex<Option<StatsCache>>,
+    metrics: Mutex<BTreeMap<(i64, MetricSource), AggregateMetricTotals>>,
     // Mutations and persistence cache fills are serialized per paste ID within
     // this store instance. Persistent multi-instance deployments still need a
     // distributed CAS/tombstone for global ordering; incident takedowns must
@@ -380,6 +445,7 @@ impl MemoryPasteStore {
             aliases: RwLock::new(HashMap::new()),
             persistence: None,
             stats_cache: Mutex::new(None),
+            metrics: Mutex::new(BTreeMap::new()),
             operation_locks: Mutex::new(HashMap::new()),
         }
     }
@@ -390,6 +456,7 @@ impl MemoryPasteStore {
             aliases: RwLock::new(HashMap::new()),
             persistence: Some(adapter),
             stats_cache: Mutex::new(None),
+            metrics: Mutex::new(BTreeMap::new()),
             operation_locks: Mutex::new(HashMap::new()),
         }
     }
@@ -794,6 +861,157 @@ impl PasteStore for MemoryPasteStore {
             None => Err(PasteMutationError::NotFound(id.to_string())),
         }
     }
+
+    async fn consume_paste(&self, id: &str) -> Result<Option<StoredPaste>, PersistenceError> {
+        let resolved = {
+            let aliases = self.aliases.read().await;
+            aliases.get(id).cloned()
+        };
+        let canonical = resolved.as_deref().unwrap_or(id);
+        let operation_lock = self.operation_lock(canonical);
+        let _operation = operation_lock.lock().await;
+
+        if let Some(adapter) = &self.persistence {
+            let consumed = adapter.consume(canonical).await?;
+            self.entries.write().await.remove(canonical);
+            self.aliases
+                .write()
+                .await
+                .retain(|_, target| target != canonical);
+            return Ok(consumed.filter(|paste| !is_expired(paste)));
+        }
+
+        let removed = self.entries.write().await.remove(canonical);
+        self.aliases
+            .write()
+            .await
+            .retain(|_, target| target != canonical);
+        Ok(removed.filter(|paste| !is_expired(paste)))
+    }
+
+    async fn revoke_paste(&self, id: &str, revoke_token: &str) -> Result<bool, PersistenceError> {
+        let resolved = {
+            let aliases = self.aliases.read().await;
+            aliases.get(id).cloned()
+        };
+        let canonical = resolved.as_deref().unwrap_or(id);
+        let operation_lock = self.operation_lock(canonical);
+        let _operation = operation_lock.lock().await;
+
+        let expected_hash = {
+            let map = self.entries.read().await;
+            map.get(canonical)
+                .and_then(|paste| paste.metadata.revoke_token_hash.clone())
+        };
+        let expected_hash = match expected_hash {
+            Some(hash) => Some(hash),
+            None => match &self.persistence {
+                Some(adapter) => adapter
+                    .load(canonical)
+                    .await?
+                    .and_then(|paste| paste.metadata.revoke_token_hash),
+                None => None,
+            },
+        };
+        let Some(expected_hash) = expected_hash else {
+            return Ok(false);
+        };
+        if !verify_revoke_token_hash(&expected_hash, revoke_token) {
+            return Ok(false);
+        }
+        if let Some(adapter) = &self.persistence {
+            adapter.delete(canonical).await?;
+        }
+        self.entries.write().await.remove(canonical);
+        self.aliases
+            .write()
+            .await
+            .retain(|_, target| target != canonical);
+        Ok(true)
+    }
+
+    async fn record_metric(&self, event: MetricEventKind, source: MetricSource) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or_default();
+        let bucket = floor_to_minute(now);
+        if let Ok(mut guard) = self.metrics.lock() {
+            guard.entry((bucket, source)).or_default().record(event);
+            // Keep bounded to 7 days in memory.
+            let cutoff = floor_to_minute(now.saturating_sub(7 * 24 * 60 * 60));
+            guard.retain(|(minute, _), _| *minute >= cutoff);
+        }
+    }
+
+    async fn query_metrics(
+        &self,
+        window_seconds: i64,
+    ) -> Result<AggregateMetricsSummary, PersistenceError> {
+        let bounded_window = window_seconds.clamp(60, 30 * 24 * 60 * 60);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or_default();
+        let cutoff = floor_to_minute(now.saturating_sub(bounded_window));
+        let mut totals = AggregateMetricTotals::default();
+        let mut by_source: BTreeMap<String, AggregateMetricTotals> = BTreeMap::new();
+        let mut buckets = Vec::new();
+        if let Ok(guard) = self.metrics.lock() {
+            for ((minute, source), counts) in guard.iter() {
+                if *minute < cutoff {
+                    continue;
+                }
+                totals.add_assign(counts);
+                by_source
+                    .entry(source.as_str().to_string())
+                    .or_default()
+                    .add_assign(counts);
+                buckets.push(AggregateMetricBucket {
+                    bucket_minute: *minute,
+                    source: *source,
+                    creates: counts.creates,
+                    reads: counts.reads,
+                    burn_reads: counts.burn_reads,
+                    denied_requests: counts.denied_requests,
+                });
+            }
+        }
+        Ok(AggregateMetricsSummary {
+            window_seconds: bounded_window,
+            totals,
+            by_source,
+            buckets,
+        })
+    }
+
+    async fn purge_expired(&self) -> Result<usize, PersistenceError> {
+        let expired: Vec<String> = {
+            let map = self.entries.read().await;
+            map.iter()
+                .filter(|(_, paste)| is_expired(paste))
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        if expired.is_empty() {
+            return Ok(0);
+        }
+        let mut removed = 0usize;
+        {
+            let mut map = self.entries.write().await;
+            for id in &expired {
+                if map.get(id).is_some_and(is_expired) {
+                    map.remove(id);
+                    removed += 1;
+                }
+            }
+        }
+        self.aliases
+            .write()
+            .await
+            .retain(|_, target| !expired.iter().any(|id| id == target));
+        Ok(removed)
+    }
 }
 
 pub type SharedPasteStore = Arc<dyn PasteStore>;
@@ -809,6 +1027,47 @@ pub enum PasteStoreInitError {
     UnsupportedBackend(String),
     #[error("COPYPASTE_PERSISTENCE_BACKEND must contain valid Unicode")]
     InvalidBackendValue,
+    #[error("conflicting storage backend environment variables: COPYPASTE_PERSISTENCE_BACKEND and STORAGE_BACKEND disagree")]
+    ConflictingBackendConfig,
+    #[error("production deployment requires explicit storage backend (COPYPASTE_PERSISTENCE_BACKEND=sqlite|redis or COPYPASTE_FORCE_MEMORY=true)")]
+    ProductionRequiresExplicitBackend,
+}
+
+fn is_production_runtime() -> bool {
+    if env::var("FLY_APP_NAME").is_ok_and(|value| !value.trim().is_empty()) {
+        return true;
+    }
+    for var in ["COPYPASTE_ENV", "APP_ENV", "RUST_ENV"] {
+        if env::var(var).is_ok_and(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "production" | "prod"
+            )
+        }) {
+            return true;
+        }
+    }
+    env::var("ROCKET_PROFILE").is_ok_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "release" | "production"
+        )
+    })
+}
+
+fn read_optional_backend_var(name: &str) -> Result<Option<String>, PasteStoreInitError> {
+    match env::var(name) {
+        Ok(value) => {
+            let trimmed = value.trim().to_string();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed))
+            }
+        }
+        Err(env::VarError::NotPresent) => Ok(None),
+        Err(env::VarError::NotUnicode(_)) => Err(PasteStoreInitError::InvalidBackendValue),
+    }
 }
 
 pub fn create_paste_store() -> Result<SharedPasteStore, PasteStoreInitError> {
@@ -817,12 +1076,25 @@ pub fn create_paste_store() -> Result<SharedPasteStore, PasteStoreInitError> {
     if server::config::env_flag_enabled("COPYPASTE_FORCE_MEMORY") {
         return Ok(Arc::new(MemoryPasteStore::new()));
     }
-    let configured = match env::var("COPYPASTE_PERSISTENCE_BACKEND") {
-        Ok(configured) => configured,
-        Err(env::VarError::NotPresent) => "memory".to_string(),
-        Err(env::VarError::NotUnicode(_)) => return Err(PasteStoreInitError::InvalidBackendValue),
+
+    let primary = read_optional_backend_var("COPYPASTE_PERSISTENCE_BACKEND")?;
+    let alias = read_optional_backend_var("STORAGE_BACKEND")?;
+
+    let configured = match (primary, alias) {
+        (Some(p), Some(a)) if !p.eq_ignore_ascii_case(&a) => {
+            return Err(PasteStoreInitError::ConflictingBackendConfig);
+        }
+        (Some(p), _) => p,
+        (None, Some(a)) => a,
+        (None, None) => {
+            if is_production_runtime() {
+                return Err(PasteStoreInitError::ProductionRequiresExplicitBackend);
+            }
+            "memory".to_string()
+        }
     };
-    match configured.trim().to_ascii_lowercase().as_str() {
+
+    match configured.to_ascii_lowercase().as_str() {
         "vault" => vault::VaultPersistenceAdapter::from_env()
             .map(|adapter| {
                 Arc::new(MemoryPasteStore::with_persistence(adapter)) as SharedPasteStore
@@ -831,6 +1103,24 @@ pub fn create_paste_store() -> Result<SharedPasteStore, PasteStoreInitError> {
                 backend: "vault",
                 reason,
             }),
+        "sqlite" => {
+            let config = SqliteStoreConfig::from_env().map_err(|reason| {
+                PasteStoreInitError::ConfiguredBackend {
+                    backend: "sqlite",
+                    reason: reason.to_string(),
+                }
+            })?;
+            let sweep_interval = config.sweep_interval;
+            let store = SqlitePasteStore::open_with_config(config).map_err(|reason| {
+                PasteStoreInitError::ConfiguredBackend {
+                    backend: "sqlite",
+                    reason: reason.to_string(),
+                }
+            })?;
+            let shared = Arc::new(store);
+            SqlitePasteStore::spawn_expiry_sweeper(&shared, sweep_interval);
+            Ok(shared as SharedPasteStore)
+        }
         "redis" => RedisPersistenceAdapter::from_env()
             .map(|adapter| {
                 Arc::new(MemoryPasteStore::with_persistence(adapter)) as SharedPasteStore
@@ -839,7 +1129,7 @@ pub fn create_paste_store() -> Result<SharedPasteStore, PasteStoreInitError> {
                 backend: "redis",
                 reason,
             }),
-        "memory" | "" => Ok(Arc::new(MemoryPasteStore::new())),
+        "memory" => Ok(Arc::new(MemoryPasteStore::new())),
         _ => Err(PasteStoreInitError::UnsupportedBackend(configured)),
     }
 }

@@ -19,7 +19,8 @@ use rocket::{
 use subtle::ConstantTimeEq;
 
 use crate::{
-    create_paste_store, EncryptionAlgorithm, PasteError, PasteFormat, PasteMetadata,
+    create_paste_store, AggregateMetricBucket, AggregateMetricTotals, AggregateMetricsSummary,
+    EncryptionAlgorithm, MetricEventKind, MetricSource, PasteError, PasteFormat, PasteMetadata,
     PasteMutationError, PersistenceLocator, SharedPasteStore, StoredContent, StoredPaste,
     WebhookConfig,
 };
@@ -291,6 +292,7 @@ fn build_rocket_with_components(
                 show_post,
                 show_raw,
                 stats_summary_api,
+                stats_metrics_api,
                 traffic_api,
                 collect_api,
                 robots_txt,
@@ -355,6 +357,7 @@ pub async fn launch() -> Result<(), Box<dyn std::error::Error>> {
         show_share,
         anchor_api,
         stats_summary_api,
+        stats_metrics_api,
         traffic_api,
         auth_challenge_api,
         auth_login_api,
@@ -380,6 +383,10 @@ pub async fn launch() -> Result<(), Box<dyn std::error::Error>> {
         AnchorRequest,
         AnchorResponse,
         StatsSummaryResponse,
+        AggregateMetricsSummary,
+        AggregateMetricTotals,
+        AggregateMetricBucket,
+        MetricSource,
         AuthChallengeResponse,
         AuthLoginRequest,
         AuthLoginResponse,
@@ -545,6 +552,83 @@ async fn stats_summary_api(
 ) -> Json<StatsSummaryResponse> {
     let stats = store.stats().await;
     Json(stats.into())
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/stats/metrics",
+    params(
+        ("window" = Option<String>, Query, description = "Aggregation window: 1h, 24h (default), or 7d"),
+    ),
+    responses(
+        (status = 200, description = "Persistent coarse aggregate metrics (zero PII, zero IPs, zero paste IDs)", body = AggregateMetricsSummary),
+        (status = 400, description = "Unsupported window parameter", body = ApiError),
+        (status = 429, description = "Read rate limit exceeded"),
+        (status = 503, description = "Metrics store unavailable", body = ApiError),
+    )
+)]
+#[get("/api/stats/metrics?<window>")]
+async fn stats_metrics_api(
+    _rate: ReadRateLimit,
+    _stats: RequireStatsRead,
+    store: &State<SharedPasteStore>,
+    window: Option<String>,
+) -> Result<Json<AggregateMetricsSummary>, (Status, Json<ApiError>)> {
+    let window_seconds = match window
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        None | Some("24h") => 24 * 60 * 60,
+        Some("1h") => 60 * 60,
+        Some("7d") => 7 * 24 * 60 * 60,
+        Some(_) => {
+            return Err((
+                Status::BadRequest,
+                Json(ApiError::new(
+                    "invalid_window",
+                    "Window must be one of: 1h, 24h, 7d",
+                )),
+            ));
+        }
+    };
+    let summary = store.query_metrics(window_seconds).await.map_err(|_| {
+        to_api_err(
+            Status::ServiceUnavailable,
+            "Metrics storage is temporarily unavailable".to_string(),
+        )
+    })?;
+    Ok(Json(summary))
+}
+
+struct ClientMetricSource(MetricSource);
+
+#[rocket::async_trait]
+impl<'r> FromRequest<'r> for ClientMetricSource {
+    type Error = ();
+
+    async fn from_request(req: &'r Request<'_>) -> Outcome<Self, Self::Error> {
+        let ua = req
+            .headers()
+            .get_one("User-Agent")
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let source = if ua.contains("copypaste")
+            || ua.starts_with("curl/")
+            || ua.starts_with("wget/")
+            || ua.starts_with("httpie/")
+        {
+            MetricSource::Cli
+        } else if req.headers().get_one("Origin").is_some()
+            || req.headers().get_one("Sec-Fetch-Mode").is_some()
+            || ua.contains("mozilla/")
+        {
+            MetricSource::Web
+        } else {
+            MetricSource::Api
+        };
+        Outcome::Success(ClientMetricSource(source))
+    }
 }
 
 #[utoipa::path(
@@ -1323,10 +1407,20 @@ async fn show_api(
     key_header: PasteKeyHeader,
     onion: OnionAccess,
     intent: ReadIntent,
+    metric_source: ClientMetricSource,
     _rate: ReadRateLimit,
 ) -> Result<Json<PasteViewResponse>, (Status, Json<ApiError>)> {
     show_api_core(
-        store, http, features, blocked, id, query, key_header, onion, intent,
+        store,
+        http,
+        features,
+        blocked,
+        id,
+        query,
+        key_header,
+        onion,
+        intent,
+        metric_source.0,
     )
     .await
 }
@@ -1341,6 +1435,7 @@ async fn preview_api(
     id: String,
     key_header: PasteKeyHeader,
     onion: OnionAccess,
+    metric_source: ClientMetricSource,
     _rate: ReadRateLimit,
 ) -> Result<Json<PasteViewResponse>, (Status, Json<ApiError>)> {
     show_api_core(
@@ -1353,6 +1448,7 @@ async fn preview_api(
         key_header,
         onion,
         ReadIntent::Preview,
+        metric_source.0,
     )
     .await
 }
@@ -1367,6 +1463,7 @@ async fn read_api(
     id: String,
     key_header: PasteKeyHeader,
     onion: OnionAccess,
+    metric_source: ClientMetricSource,
     _rate: ReadRateLimit,
 ) -> Result<Json<PasteViewResponse>, (Status, Json<ApiError>)> {
     show_api_core(
@@ -1379,6 +1476,7 @@ async fn read_api(
         key_header,
         onion,
         ReadIntent::Read,
+        metric_source.0,
     )
     .await
 }
@@ -1394,8 +1492,12 @@ async fn show_api_core(
     key_header: PasteKeyHeader,
     onion: OnionAccess,
     intent: ReadIntent,
+    source: MetricSource,
 ) -> Result<Json<PasteViewResponse>, (Status, Json<ApiError>)> {
     if request_or_canonical_blocked(blocked, store, &id).await {
+        store
+            .record_metric(MetricEventKind::DeniedRequest, source)
+            .await;
         return Err(to_api_err(Status::NotFound, "Paste not found".to_string()));
     }
 
@@ -1485,6 +1587,9 @@ async fn show_api_core(
     let text = match decrypt_content(&paste.content, key.as_deref()) {
         Ok(text) => text,
         Err(DecryptError::MissingKey) => {
+            store
+                .record_metric(MetricEventKind::DeniedRequest, source)
+                .await;
             return Err((
                 Status::Unauthorized,
                 Json(ApiError::new(
@@ -1494,6 +1599,9 @@ async fn show_api_core(
             ));
         }
         Err(DecryptError::InvalidKey) => {
+            store
+                .record_metric(MetricEventKind::DeniedRequest, source)
+                .await;
             return Err((
                 Status::Forbidden,
                 Json(ApiError::new(
@@ -1504,17 +1612,18 @@ async fn show_api_core(
         }
     };
 
-    // Burn-after-reading is serialized within this process. A durable deletion
-    // failure is fail-closed; cross-instance reads still require an atomic
-    // shared-store consume primitive to provide an exactly-once guarantee.
+    // Burn-after-reading uses an atomic single-consumer consume_paste primitive
+    // (BEGIN IMMEDIATE DELETE ... RETURNING in SQLite, GETDEL in Redis, write-lock
+    // remove in memory) so concurrent readers never both receive the content.
     if paste.burn_after_reading {
         let webhook_config = features
             .allow_webhooks
             .then(|| paste.metadata.webhook.clone())
             .flatten();
         let mut events_to_fire = Vec::new();
-        match store.delete_paste(&id).await {
-            Ok(true) => {
+        match store.consume_paste(&id).await {
+            Ok(Some(_)) => {
+                store.record_metric(MetricEventKind::BurnRead, source).await;
                 if let Some(config) = webhook_config.clone() {
                     events_to_fire.push((config, WebhookEvent::Viewed));
                 }
@@ -1522,7 +1631,10 @@ async fn show_api_core(
                     events_to_fire.push((config, WebhookEvent::Consumed));
                 }
             }
-            Ok(false) => {
+            Ok(None) => {
+                store
+                    .record_metric(MetricEventKind::DeniedRequest, source)
+                    .await;
                 return Err(public_paste_absence());
             }
             Err(_) => {
@@ -1545,6 +1657,8 @@ async fn show_api_core(
                 paste.metadata.bundle_label.clone(),
             );
         }
+    } else {
+        store.record_metric(MetricEventKind::Read, source).await;
     }
 
     let encryption = match &paste.content {
@@ -1595,6 +1709,7 @@ async fn show_api_core(
     )
 )]
 #[post("/", data = "<body>")]
+#[allow(clippy::too_many_arguments)] // Rocket request guards are handler parameters.
 async fn create(
     _rate: CreateRateLimit,
     _challenge: RequireCreateChallenge,
@@ -1603,10 +1718,14 @@ async fn create(
     features: &State<FeaturePolicy>,
     body: Json<CreatePasteRequest>,
     onion: OnionAccess,
+    metric_source: ClientMetricSource,
 ) -> Result<String, (Status, String)> {
     let mut body = body.into_inner();
     body.owner_pubkey_hash = authenticated_owner(&auth);
     let created = create_paste_internal(store.inner(), body, &onion, features.inner()).await?;
+    store
+        .record_metric(MetricEventKind::Create, metric_source.0)
+        .await;
     // Preserve the legacy server-rendered route for non-API clients. The JSON
     // API returns the React share route (`/p/{id}`).
     Ok(format!("/{}", created.id))
@@ -1629,6 +1748,7 @@ async fn create(
     )
 )]
 #[post("/api/pastes", data = "<body>")]
+#[allow(clippy::too_many_arguments)] // Rocket request guards are handler parameters.
 async fn create_api(
     _rate: CreateRateLimit,
     _challenge: RequireCreateChallenge,
@@ -1637,10 +1757,14 @@ async fn create_api(
     features: &State<FeaturePolicy>,
     body: Result<Json<CreatePasteRequest>, rocket::serde::json::Error<'_>>,
     onion: OnionAccess,
+    metric_source: ClientMetricSource,
 ) -> Result<Json<CreatePasteResponse>, (Status, Json<ApiError>)> {
     let body = match body {
         Ok(json) => json,
         Err(_) => {
+            store
+                .record_metric(MetricEventKind::DeniedRequest, metric_source.0)
+                .await;
             return Err((
                 Status::BadRequest,
                 Json(ApiError::new("invalid_request", "Invalid JSON request")),
@@ -1656,6 +1780,9 @@ async fn create_api(
     let created = create_paste_internal(store.inner(), body, &onion, features.inner())
         .await
         .map_err(|(s, msg)| to_api_err(s, msg))?;
+    store
+        .record_metric(MetricEventKind::Create, metric_source.0)
+        .await;
     Ok(Json(created))
 }
 
@@ -1884,8 +2011,11 @@ async fn show_html_core(
                     let mut events_to_fire = Vec::new();
 
                     if paste.burn_after_reading {
-                        match store.delete_paste(&id).await {
-                            Ok(true) => {
+                        match store.consume_paste(&id).await {
+                            Ok(Some(_)) => {
+                                store
+                                    .record_metric(MetricEventKind::BurnRead, MetricSource::Web)
+                                    .await;
                                 if let Some(config) = webhook_config.clone() {
                                     events_to_fire.push((config.clone(), WebhookEvent::Viewed));
                                 }
@@ -1893,12 +2023,24 @@ async fn show_html_core(
                                     events_to_fire.push((config, WebhookEvent::Consumed));
                                 }
                             }
-                            Ok(false) => return Err(Status::NotFound),
+                            Ok(None) => {
+                                store
+                                    .record_metric(
+                                        MetricEventKind::DeniedRequest,
+                                        MetricSource::Web,
+                                    )
+                                    .await;
+                                return Err(Status::NotFound);
+                            }
                             Err(_) => {
                                 rocket::error!("burn_delete_failed");
                                 return Err(Status::ServiceUnavailable);
                             }
                         }
+                    } else {
+                        store
+                            .record_metric(MetricEventKind::Read, MetricSource::Web)
+                            .await;
                     }
 
                     for (config, event) in events_to_fire {
@@ -2012,8 +2154,11 @@ async fn show_raw(
                             .allow_webhooks
                             .then(|| paste.metadata.webhook.clone())
                             .flatten();
-                        match store.delete_paste(&id).await {
-                            Ok(true) => {
+                        match store.consume_paste(&id).await {
+                            Ok(Some(_)) => {
+                                store
+                                    .record_metric(MetricEventKind::BurnRead, MetricSource::Cli)
+                                    .await;
                                 if let Some(config) = webhook_config.clone() {
                                     trigger_webhook(
                                         http.inner().0.clone(),
@@ -2033,12 +2178,24 @@ async fn show_raw(
                                     );
                                 }
                             }
-                            Ok(false) => return Err(Status::NotFound),
+                            Ok(None) => {
+                                store
+                                    .record_metric(
+                                        MetricEventKind::DeniedRequest,
+                                        MetricSource::Cli,
+                                    )
+                                    .await;
+                                return Err(Status::NotFound);
+                            }
                             Err(_) => {
                                 rocket::error!("burn_delete_failed");
                                 return Err(Status::ServiceUnavailable);
                             }
                         }
+                    } else {
+                        store
+                            .record_metric(MetricEventKind::Read, MetricSource::Cli)
+                            .await;
                     }
 
                     Ok(content::RawText(text))

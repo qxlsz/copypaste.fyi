@@ -49,7 +49,21 @@ def check(config):
             "Configure both onion settings or leave both empty.")
 
     store = env["COPYPASTE_PERSISTENCE_BACKEND"]
-    require(store in ("memory", "redis"), "Select memory or redis for COPYPASTE_PERSISTENCE_BACKEND.")
+    require(store in ("memory", "sqlite", "redis"),
+            "Select memory, sqlite, or redis for COPYPASTE_PERSISTENCE_BACKEND.")
+    if store == "sqlite":
+        volumes = app.get("volumes") or []
+        has_data_mount = any(
+            (isinstance(v, dict) and v.get("target") == "/data")
+            or (isinstance(v, str) and v.rstrip().endswith(":/data"))
+            for v in volumes
+        )
+        require(has_data_mount, "Mount a persistent volume at /data for sqlite storage.")
+        db_path = (env.get("COPYPASTE_PASTE_SQLITE_PATH") or "").strip()
+        require(
+            db_path.startswith("/data/") and ".." not in db_path.split("/"),
+            "Set COPYPASTE_PASTE_SQLITE_PATH inside /data for sqlite storage.",
+        )
     if store == "redis":
         token = env["UPSTASH_REDIS_REST_TOKEN"]
         require(re.fullmatch(r"[!-~]{1,4096}", token), "Set UPSTASH_REDIS_REST_TOKEN.")
@@ -66,7 +80,11 @@ def check(config):
     if origin not in map(str.strip, env["COPYPASTE_ALLOWED_ORIGINS"].split(",")):
         print("Check COPYPASTE_ALLOWED_ORIGINS before using the loopback browser UI.")
     access = "token required" if locked == "true" else "anonymous writes enabled"
-    storage = "memory, lost on restart" if store == "memory" else "Redis, connectivity unchecked"
+    storage = {
+        "memory": "memory, lost on restart",
+        "sqlite": "SQLite durable storage on /data",
+        "redis": "Redis, connectivity unchecked",
+    }[store]
     print(f"Compose configuration OK for {origin} ({access}, {storage}, strict verification).")
 
 

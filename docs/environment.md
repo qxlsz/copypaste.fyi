@@ -54,11 +54,14 @@ win over bridged values. Invalid config can still fail validation before bridgin
 | `COPYPASTE_PUBLIC_STATS` | False (true by default in Rust unit-test builds). Otherwise stats require admin access. |
 | `COPYPASTE_GOOGLE_CLIENT_ID` | Unset disables Google sign-in. The client ID is returned publicly by the providers endpoint. |
 | `COPYPASTE_ONION_HOST`, `COPYPASTE_ONION_INGRESS_TOKEN` | Both absent or both set. Use an onion hostname and a private 32–512 byte visible ASCII token. |
-| `COPYPASTE_STORAGE_BACKEND` | TOML backend override, `memory` or `redis`. Direct `COPYPASTE_PERSISTENCE_BACKEND` wins. Defaults to memory. |
-| `COPYPASTE_FORCE_MEMORY` | False. True bypasses persistence selection. Fly, Homebrew service and systemd set true. Keep Fly anonymous and on one app machine. |
-| `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN` | Required for Redis. URL overrides TOML `storage.url`. Use a clean HTTPS origin (HTTP only on loopback) and a private token. |
-| `COPYPASTE_REDIS_KEY_PREFIX` | Redis key namespace, default `paste:`. |
-| `COPYPASTE_SQLITE_PATH` | Unset disables persistent API-key storage. Root Dockerfile sets `/data/copypaste.db`. See [directory permissions](../CLAUDE.md). `COPYPASTE_STORAGE_PATH` is a separate config field (default `./copypaste.db`) and does not select the SQLite file. |
+| `COPYPASTE_STORAGE_BACKEND`, `STORAGE_BACKEND` | Backend selector (`memory`, `sqlite`, or `redis`). `COPYPASTE_PERSISTENCE_BACKEND` is the primary runtime variable; setting both `COPYPASTE_PERSISTENCE_BACKEND` and `STORAGE_BACKEND` to different values fails startup. In production (`FLY_APP_NAME`, `COPYPASTE_ENV=production`, or `ROCKET_PROFILE=release`), leaving storage unset without `COPYPASTE_FORCE_MEMORY=true` fails closed rather than silently falling back to memory. |
+| `COPYPASTE_FORCE_MEMORY` | False. True bypasses persistence selection. Fly, Homebrew service and systemd set true while in memory mode. Keep Fly anonymous and on one app machine. |
+| `COPYPASTE_PASTE_SQLITE_PATH`, `SQLITE_PATH` | Path for the durable SQLite paste database when backend is `sqlite`. Precedence: `COPYPASTE_PASTE_SQLITE_PATH` -> `SQLITE_PATH` -> `COPYPASTE_STORAGE_PATH` -> `COPYPASTE_SQLITE_PATH` -> `./data/copypaste-pastes.db`. Parent directory must be owner-only `0700` (auto-created at `0700` if missing); database and `-wal`/`-shm` sidecars are enforced to `0600`. |
+| `COPYPASTE_SQLITE_SYNCHRONOUS` | SQLite WAL durability mode: `NORMAL` (default) or `FULL`. |
+| `COPYPASTE_SWEEP_INTERVAL_SECS` | Periodic SQLite TTL expiry sweep interval in seconds (1..86400, default `60`). |
+| `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN` | Required for Redis. URL overrides TOML `storage.url`. Use a clean HTTPS origin (HTTP only on loopback) and a private token. Burn-after-reading uses atomic `GETDEL`. |
+| `COPYPASTE_REDIS_KEY_PREFIX` | Non-empty Redis key namespace, default `paste:`. |
+| `COPYPASTE_SQLITE_PATH` | Unset disables persistent API-key storage. Root Dockerfile sets `/data/copypaste.db`. See [directory permissions](../CLAUDE.md). When backend is `sqlite` and no paste-specific path is set, `COPYPASTE_SQLITE_PATH` is also reused cleanly with separate tables. |
 | `COPYPASTE_LOG_FORMAT`, `COPYPASTE_LOG_LEVEL` | Validated config fields, defaults `json`, `info`. Logging uses `RUST_LOG` for env_logger (Fly sets `info`) and `ROCKET_LOG_LEVEL` for Rocket (Compose sets `normal`). Otherwise library defaults apply. |
 | `CRYPTO_VERIFIER_URL`, `COPYPASTE_REQUIRE_CRYPTO_VERIFICATION` | Default `http://localhost:8001`, strict checks false. Compose uses `http://crypto-verifier.internal:8001` and defaults to strict. Fly uses private process DNS and requires verification. See [server-side encryption](encryption.md). |
 

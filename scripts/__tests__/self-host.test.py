@@ -68,6 +68,9 @@ class Setup(unittest.TestCase):
         self.check("different", COPYPASTE_AUTH_TOKEN=CANARY, COPYPASTE_ADMIN_TOKEN=CANARY)
 
     def test_persistence(self):
+        self.env["COPYPASTE_PERSISTENCE_BACKEND"] = "sqlite"
+        self.check("SQLite durable storage", True)
+        self.check("/data", COPYPASTE_PASTE_SQLITE_PATH="/tmp/ephemeral.db")
         self.env["COPYPASTE_PERSISTENCE_BACKEND"] = "redis"
         self.check("UPSTASH_REDIS_REST_TOKEN")
         self.env["UPSTASH_REDIS_REST_TOKEN"] = CANARY
