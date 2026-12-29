@@ -270,6 +270,7 @@ fn build_rocket_with_components(
                 api_preflight,
                 index,
                 about,
+                stats_page,
                 create,
                 create_api,
                 create_alias_api,
@@ -3032,6 +3033,12 @@ async fn index() -> content::RawHtml<String> {
     content::RawHtml(include_str!("../../static/index.html").to_string())
 }
 
+// Keep direct self-host navigation out of the legacy /<id> reader.
+#[get("/stats")]
+async fn stats_page() -> content::RawHtml<String> {
+    index().await
+}
+
 #[get("/about")]
 async fn about() -> content::RawHtml<String> {
     content::RawHtml(include_str!("../../static/index.html").to_string())
@@ -3712,6 +3719,18 @@ mod tests {
                 .expect("guarded content")
                 .contains("same guarded content"));
         }
+    }
+
+    #[test]
+    fn stats_navigation_serves_only_the_private_app_shell() {
+        let client = Client::tracked(build_rocket(Arc::new(MemoryPasteStore::new()))).unwrap();
+        let page = client.get("/stats").dispatch();
+        assert_eq!(page.status(), Status::Ok);
+        assert_eq!(
+            page.headers().get_one("Cache-Control"),
+            Some("private, no-store")
+        );
+        assert_eq!(page.into_string(), client.get("/").dispatch().into_string());
     }
 
     #[test]

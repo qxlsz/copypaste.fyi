@@ -291,7 +291,7 @@ test("phone keyboard leaves Get link and active privacy settings visible", async
     const burn = page.getByRole("switch", { name: "Burn after reading" });
     await burn.click();
     await expect(
-      page.getByText(/Link previews can use up the only read/),
+      page.getByText(/The page asks before opening. API and raw reads use the link/),
     ).toBeVisible();
     await expect(summary).toHaveText("10 minutes · Burn · Unencrypted");
     const action = page.getByRole("button", { name: "Get link", exact: true });

@@ -395,6 +395,15 @@ function Reader() {
         />
       );
     }
+    // Legacy Rocket can return the HTML app shell for unknown API routes.
+    if (error instanceof SyntaxError) {
+      return (
+        <EmptyState
+          title="Preview unavailable"
+          body="This server didn’t return a safe preview. Ask the operator to update it."
+        />
+      );
+    }
     const message = error instanceof Error ? error.message : "Unknown error";
     const isBackendDown = message.includes("timed out") || message.includes("Failed to fetch");
     const attestationRequired =

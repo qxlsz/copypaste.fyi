@@ -29,7 +29,7 @@ export const ThemeProvider = ({ children }: { children: ReactNode }) => {
     themeMeta.setAttribute("content", themeColor);
     const icon = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
     if (icon) {
-      icon.href = theme === "dark" ? "/copypaste-dark.svg" : "/copypaste-light.svg";
+      icon.href = `${import.meta.env.BASE_URL}copypaste-${theme}.svg`;
     }
     try {
       window.localStorage.setItem(STORAGE_KEY, theme);

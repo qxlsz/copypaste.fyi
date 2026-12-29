@@ -609,7 +609,7 @@ export const PasteFormPage = () => {
                   ? "This link needs a separate key. Save the key or receipt before leaving."
                   : "Anyone with the link can read this unlisted paste."}
                 {burnAfterReading
-                  ? " Opening it can burn the paste."
+                  ? " The first successful read uses the link."
                   : " Expires in " +
                     retentionOptions
                       .find((item) => item.value === retentionMinutes)
@@ -937,7 +937,7 @@ export const PasteFormPage = () => {
             )}
             {burnAfterReading && (
               <p className="issue text-warning">
-                Link previews can use up the only read. Deletion isn’t guaranteed.
+                The page asks before opening. API and raw reads use the link. Deletion is best-effort.
               </p>
             )}
             {review !== null && !requiresKey && (

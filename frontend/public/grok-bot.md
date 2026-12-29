@@ -16,6 +16,8 @@ GET /api/pastes/{id}
 Encrypted reads require X-Paste-Key. For a private v1 receipt verify the trusted origin and exact /api/pastes/{id} path of get. Send only headers["X-Paste-Key"] without redirects.
 Read content from the JSON response. A successful read consumes a burn_after_reading paste.
 
+Share /p/{id} with people. The page asks before a one-time read. Direct API and raw GETs and MCP read_paste can consume it. Never prefetch or retry a read automatically.
+
 ## Local VM (Grok / Cursor)
 
 Do not follow the Apple brew path on a cloud agent.

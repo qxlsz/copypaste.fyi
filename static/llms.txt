@@ -17,6 +17,8 @@ GET /api/pastes/{id} with X-Paste-Key for encrypted reads.
 401 key_required or 403 invalid_key leaves the paste intact. Success consumes a burn paste.
 404 covers missing, expired and consumed pastes. Respect 429 rate limits.
 
+Share /p/{id} with people. The page asks before a one-time read. Direct API and raw GETs and MCP read_paste can consume it. Never retry a read automatically.
+
 ## Private handoff
 printf 'sample' | copypaste send --host http://127.0.0.1:8000 --agent --format markdown --ttl 15m --burn
 Stdout is one private JSON receipt. --agent defaults to AES-256-GCM.

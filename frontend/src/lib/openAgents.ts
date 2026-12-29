@@ -171,6 +171,7 @@ Raw: GET /raw/{id}
 
 ## Rules
 - Type → Get link → share. There is no public listing.
+- Ask before reading. API and raw GETs can use the only read. Never prefetch or retry.
 - Missing, burned, and expired reads are the same 404.
 - Never put tokens in argv, query strings, or chat URLs.
 - Discovery: https://www.copypaste.fyi/.well-known/copypaste.json
