@@ -34,7 +34,7 @@ use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use rand::{rngs::SysRng, RngExt, TryRng};
 
 use super::api_keys::{
-    ApiKeyStoreOpenError, OwnerBearerToken, RateLimiter, RequireAdminAuth,
+    ApiKeyStoreOpenError, OptionalScopedReadAuth, OwnerBearerToken, RateLimiter, RequireAdminAuth,
     RequireMutationWriteAuth, RequireWriteAuth, SharedApiKeyStore, SharedRateLimiter,
     SqliteApiKeyStore, StaticAuthTokens, WritePrincipal,
 };
@@ -45,6 +45,8 @@ use super::blockchain::{
 };
 use super::burst::{AdaptiveBurstDefense, BurstDecision, SharedBurstDefense};
 use super::challenge::{RequireCreateChallenge, SharedChallengeStore};
+use super::channels::{ChannelStore, SharedChannelStore};
+use super::claim_codes::{ClaimCodeStore, SharedClaimCodeStore};
 use super::cors::{api_preflight, Cors};
 use super::crypto::{decrypt_content, encrypt_content, DecryptError};
 use super::embedded::{
@@ -65,6 +67,11 @@ use super::models::{
 use super::rate_limit::{CreateRateLimit, PasteRateLimiter, ReadRateLimit};
 use super::telemetry::{
     DurableWindowTotals, SharedTelemetry, TelemetryFairing, TelemetrySnapshot, TelemetryStore,
+};
+use super::tokens::{EphemeralTokenStore, SharedEphemeralTokenStore};
+use super::typed_content::{
+    extract_typed_bundle, validate_content_type, validate_typed_bundle, validate_typed_payload,
+    TypedBundle, CONTENT_TYPE_BUNDLE,
 };
 
 struct ClientKey(String);
@@ -291,6 +298,10 @@ fn build_rocket_with_components_and_burst(
     let session_store: SharedSessionStore = std::sync::Arc::new(SessionStore::new());
     let telemetry_store: SharedTelemetry = std::sync::Arc::new(TelemetryStore::new());
     let burst_store: SharedBurstDefense = std::sync::Arc::new(burst_defense);
+    let claim_code_store: SharedClaimCodeStore = std::sync::Arc::new(ClaimCodeStore::new());
+    let channel_store: SharedChannelStore = std::sync::Arc::new(ChannelStore::new());
+    let ephemeral_token_store: SharedEphemeralTokenStore =
+        std::sync::Arc::new(EphemeralTokenStore::new());
 
     // Merge onto Rocket's standard figment so ROCKET_ADDRESS / ROCKET_PORT /
     // Rocket.toml still apply — `.configure(Config { ..Default::default() })`
@@ -316,6 +327,9 @@ fn build_rocket_with_components_and_burst(
         .manage(rate_limiter)
         .manage(webhook_client)
         .manage(session_store)
+        .manage(claim_code_store)
+        .manage(channel_store)
+        .manage(ephemeral_token_store)
         .manage(std::sync::Arc::new(
             super::challenge::ChallengeStore::from_env(),
         ))
@@ -392,6 +406,15 @@ fn build_rocket_with_components_and_burst(
                 embedded_assets,
                 embedded_root_asset,
                 static_view_css,
+                agent_routes::claim_paste_api,
+                agent_routes::mint_claim_code_api,
+                agent_routes::create_channel_api,
+                agent_routes::post_channel_message_api,
+                agent_routes::read_channel_messages_api,
+                agent_routes::stream_channel_api,
+                agent_routes::mint_token_api,
+                agent_routes::list_tokens_api,
+                agent_routes::revoke_token_api,
                 spa_fallback
             ],
         );
@@ -448,11 +471,36 @@ pub async fn launch() -> Result<(), Box<dyn std::error::Error>> {
         agent_discovery,
         admin_get_paste_api,
         admin_delete_paste_api,
+        agent_routes::claim_paste_api,
+        agent_routes::mint_claim_code_api,
+        agent_routes::create_channel_api,
+        agent_routes::post_channel_message_api,
+        agent_routes::read_channel_messages_api,
+        agent_routes::mint_token_api,
+        agent_routes::list_tokens_api,
+        agent_routes::revoke_token_api,
     ),
     components(schemas(
         CreatePasteApiSchema,
         CreatePasteResponse,
         RevokePasteResponse,
+        super::models::ClaimPasteRequest,
+        super::models::MintClaimCodeRequest,
+        super::models::MintClaimCodeResponse,
+        super::typed_content::TypedBundle,
+        super::typed_content::TypedBundleFile,
+        super::channels::CreateChannelRequest,
+        super::channels::CreateChannelResponse,
+        super::channels::PostChannelMessageRequest,
+        super::channels::PostChannelMessageResponse,
+        super::channels::ChannelMessage,
+        super::channels::ReadChannelResponse,
+        super::tokens::TokenScope,
+        super::tokens::MintTokenRequest,
+        super::tokens::MintTokenResponse,
+        super::tokens::ScopedTokenInfo,
+        super::tokens::ListTokensResponse,
+        super::tokens::RevokeTokenResponse,
         UpdatePasteRequest,
         UpdatePasteResponse,
         FinalizePasteRequest,
@@ -518,10 +566,14 @@ struct AgentDiscovery {
     copypaste: u8,
     create: String,
     read: String,
+    claim: String,
+    channels: String,
+    tokens: String,
     write_header: String,
     key_header: String,
     encryption: Vec<EncryptionAlgorithm>,
     formats: Vec<PasteFormat>,
+    content_types: Vec<String>,
     open: std::collections::BTreeMap<String, String>,
     openapi: String,
     llms: String,
@@ -555,6 +607,9 @@ fn grok_bot_md() -> content::RawText<&'static str> {
 
 #[path = "mcp.rs"]
 mod mcp;
+
+#[path = "agent_routes.rs"]
+mod agent_routes;
 
 #[get("/health")]
 async fn health_api() -> Json<HealthResponse> {
@@ -1793,6 +1848,7 @@ async fn show_api(
     intent: ReadIntent,
     metric_source: ClientMetricSource,
     _rate: ReadRateLimit,
+    _scoped: OptionalScopedReadAuth,
 ) -> Result<Json<PasteViewResponse>, (Status, Json<ApiError>)> {
     show_api_core(
         store,
@@ -1823,6 +1879,7 @@ async fn preview_api(
     onion: OnionAccess,
     metric_source: ClientMetricSource,
     _rate: ReadRateLimit,
+    _scoped: OptionalScopedReadAuth,
 ) -> Result<Json<PasteViewResponse>, (Status, Json<ApiError>)> {
     show_api_core(
         store,
@@ -1853,6 +1910,7 @@ async fn read_api(
     onion: OnionAccess,
     metric_source: ClientMetricSource,
     _rate: ReadRateLimit,
+    _scoped: OptionalScopedReadAuth,
 ) -> Result<Json<PasteViewResponse>, (Status, Json<ApiError>)> {
     show_api_core(
         store,
@@ -2110,6 +2168,8 @@ async fn show_api_core(
         }),
     };
 
+    let bundle = extract_typed_bundle(paste.metadata.content_type.as_deref(), &text);
+
     Ok(Json(PasteViewResponse {
         id,
         format: paste.format,
@@ -2122,6 +2182,8 @@ async fn show_api_core(
         is_live: paste.is_live,
         zero_knowledge: paste.metadata.is_zero_knowledge,
         time_lock,
+        content_type: paste.metadata.content_type,
+        bundle,
     }))
 }
 
@@ -2147,6 +2209,7 @@ async fn create(
     telemetry: &State<SharedTelemetry>,
     burst: &State<SharedBurstDefense>,
     challenges: &State<SharedChallengeStore>,
+    claim_codes: &State<SharedClaimCodeStore>,
     features: &State<FeaturePolicy>,
     body: Json<CreatePasteRequest>,
     onion: OnionAccess,
@@ -2177,9 +2240,15 @@ async fn create(
     }
     let mut body = body.into_inner();
     body.owner_pubkey_hash = authenticated_owner(&auth);
-    let created = create_paste_internal(store.inner(), body, &onion, features.inner())
-        .await
-        .map_err(PlainErrorWithRetry::from)?;
+    let created = create_paste_internal(
+        store.inner(),
+        Some(claim_codes.inner()),
+        body,
+        &onion,
+        features.inner(),
+    )
+    .await
+    .map_err(PlainErrorWithRetry::from)?;
     record_metric_event(
         store.inner(),
         telemetry.inner(),
@@ -2218,6 +2287,7 @@ async fn create_api(
     telemetry: &State<SharedTelemetry>,
     burst: &State<SharedBurstDefense>,
     challenges: &State<SharedChallengeStore>,
+    claim_codes: &State<SharedClaimCodeStore>,
     features: &State<FeaturePolicy>,
     body: Result<Json<CreatePasteRequest>, rocket::serde::json::Error<'_>>,
     onion: OnionAccess,
@@ -2275,9 +2345,15 @@ async fn create_api(
     // claims are ignored for anonymous, static-token, and API-key principals.
     body.owner_pubkey_hash = authenticated_owner(&auth);
 
-    let created = create_paste_internal(store.inner(), body, &onion, features.inner())
-        .await
-        .map_err(|(s, msg)| ApiErrorWithRetry::from(to_api_err(s, msg)))?;
+    let created = create_paste_internal(
+        store.inner(),
+        Some(claim_codes.inner()),
+        body,
+        &onion,
+        features.inner(),
+    )
+    .await
+    .map_err(|(s, msg)| ApiErrorWithRetry::from(to_api_err(s, msg)))?;
     record_metric_event(
         store.inner(),
         telemetry.inner(),
@@ -2291,7 +2367,10 @@ async fn create_api(
 fn authenticated_owner(auth: &RequireWriteAuth) -> Option<String> {
     match &auth.0 {
         WritePrincipal::UserSession { pubkey_hash } => Some(pubkey_hash.clone()),
-        WritePrincipal::Anonymous | WritePrincipal::StaticToken | WritePrincipal::ApiKey(_) => None,
+        WritePrincipal::Anonymous
+        | WritePrincipal::StaticToken
+        | WritePrincipal::ApiKey(_)
+        | WritePrincipal::EphemeralToken(_) => None,
     }
 }
 
@@ -3111,19 +3190,65 @@ fn expiration_from_retention(
 
 async fn create_paste_internal(
     store: &SharedPasteStore,
+    claim_codes: Option<&SharedClaimCodeStore>,
     mut body: CreatePasteRequest,
     _onion: &OnionAccess,
     features: &FeaturePolicy,
 ) -> Result<CreatePasteResponse, (Status, String)> {
-    // Validate content
-    if body.content.trim().is_empty() {
-        return Err((Status::BadRequest, "Content cannot be empty".into()));
-    }
-    if body.content.len() > max_paste_size() {
-        return Err((
-            Status::PayloadTooLarge,
-            "Content exceeds maximum paste size".into(),
-        ));
+    // Validate optional typed bundle files or semantic content_type before
+    // any cryptographic work or persistence.
+    let (canonical_content_type, content_text) = if let Some(files) = body.files.take() {
+        if !body.content.trim().is_empty() {
+            return Err((
+                Status::BadRequest,
+                "Provide either files or content, not both".into(),
+            ));
+        }
+        if let Some(ref raw_ct) = body.content_type {
+            let ct = validate_content_type(raw_ct).map_err(|m| (Status::BadRequest, m.into()))?;
+            if ct != CONTENT_TYPE_BUNDLE {
+                return Err((
+                    Status::BadRequest,
+                    "files requires content_type application/vnd.copypaste.bundle+json".into(),
+                ));
+            }
+        }
+        let bundle = TypedBundle { files };
+        let canonical = validate_typed_bundle(&bundle, max_paste_size())
+            .map_err(|m| (Status::BadRequest, m.into()))?;
+        (Some(CONTENT_TYPE_BUNDLE.to_owned()), canonical)
+    } else {
+        if body.content.trim().is_empty() {
+            return Err((Status::BadRequest, "Content cannot be empty".into()));
+        }
+        if body.content.len() > max_paste_size() {
+            return Err((
+                Status::PayloadTooLarge,
+                "Content exceeds maximum paste size".into(),
+            ));
+        }
+        let raw_content = std::mem::take(&mut body.content);
+        if let Some(ref raw_ct) = body.content_type {
+            let ct = validate_content_type(raw_ct).map_err(|m| (Status::BadRequest, m.into()))?;
+            let validated = validate_typed_payload(ct, &raw_content, max_paste_size())
+                .map_err(|m| (Status::BadRequest, m.into()))?;
+            (Some(ct.to_owned()), validated)
+        } else {
+            (None, raw_content)
+        }
+    };
+
+    if body.claim_code {
+        if let Some(ttl) = body.claim_code_ttl_seconds {
+            if !(super::claim_codes::MIN_CLAIM_TTL_SECS..=super::claim_codes::MAX_CLAIM_TTL_SECS)
+                .contains(&ttl)
+            {
+                return Err((
+                    Status::BadRequest,
+                    "claim_code_ttl_seconds must be between 60 and 3600".into(),
+                ));
+            }
+        }
     }
 
     if body.webhook.is_some() && !features.allow_webhooks {
@@ -3187,12 +3312,10 @@ async fn create_paste_internal(
                 "Zero-knowledge pastes cannot also use server-side encryption".into(),
             ));
         }
-        validate_zero_knowledge_envelope(&body.content)?;
+        validate_zero_knowledge_envelope(&content_text)?;
     }
 
-    // Resolve content (handle encryption). Move the content buffer out of the
-    // request so the plain-text path avoids cloning up to 10 MiB.
-    let content_text = std::mem::take(&mut body.content);
+    // Resolve content (handle encryption).
     let content = if body.zero_knowledge {
         StoredContent::Plain { text: content_text }
     } else {
@@ -3303,6 +3426,7 @@ async fn create_paste_internal(
     metadata.tor_access_only = body.tor_access_only;
     metadata.owner_pubkey_hash = body.owner_pubkey_hash;
     metadata.workspace = body.workspace;
+    metadata.content_type = canonical_content_type.clone();
 
     // Calculate expiration, honouring the bridged retention config knobs:
     // apply the configured default when the request omits retention, and
@@ -3380,6 +3504,19 @@ async fn create_paste_internal(
         None
     };
 
+    let (claim_code, claim_code_expires_at) = if body.claim_code {
+        if let Some(claim_store) = claim_codes {
+            let minted = claim_store
+                .mint(&id, body.claim_code_ttl_seconds, expires_at)
+                .map_err(|msg| (Status::BadRequest, msg.to_string()))?;
+            (Some(minted.code), Some(minted.expires_at))
+        } else {
+            (None, None)
+        }
+    } else {
+        (None, None)
+    };
+
     Ok(CreatePasteResponse {
         id: id.clone(),
         path: path.clone(),
@@ -3389,6 +3526,9 @@ async fn create_paste_internal(
         is_live,
         revoke_token: Some(revoke_token),
         zero_knowledge: body.zero_knowledge,
+        claim_code,
+        claim_code_expires_at,
+        content_type: canonical_content_type,
     })
 }
 
@@ -3557,6 +3697,9 @@ async fn create_alias_api(
         is_live: false,
         revoke_token: None,
         zero_knowledge: paste.metadata.is_zero_knowledge,
+        claim_code: None,
+        claim_code_expires_at: None,
+        content_type: paste.metadata.content_type,
     }))
 }
 

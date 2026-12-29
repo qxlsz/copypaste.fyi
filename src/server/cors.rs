@@ -8,7 +8,7 @@ use url::Url;
 const DEFAULT_ALLOWED_ORIGINS: &str = "https://copypaste.fyi,https://www.copypaste.fyi";
 const ALLOWED_METHODS: &str = "GET,POST,PUT,PATCH,DELETE,OPTIONS";
 const ALLOWED_HEADERS: &str =
-    "Content-Type,Authorization,X-Requested-With,X-Paste-Key,X-Revoke-Token,X-CopyPaste-Write-Token,X-CopyPaste-Challenge,MCP-Protocol-Version";
+    "Content-Type,Authorization,X-Requested-With,X-Paste-Key,X-Revoke-Token,X-CopyPaste-Write-Token,X-CopyPaste-Challenge,MCP-Protocol-Version,X-Channel-Token,Last-Event-ID";
 const EXPOSED_HEADERS: &str = "Content-Type,Retry-After";
 const MAX_AGE_SECONDS: &str = "86400";
 
@@ -131,6 +131,9 @@ fn is_private_route(path: &str) -> bool {
             "/api/metrics",
             "/metrics",
             "/api/collect",
+            "/api/claim",
+            "/api/channels",
+            "/api/tokens",
             "/mcp",
         ]
         .iter()

@@ -39,6 +39,17 @@ enum Command {
         #[arg(long, env = HOST_ENV, default_value = DEFAULT_HOST)]
         host: String,
     },
+    /// Run a local zero-knowledge MCP stdio bridge (for Claude Code, Cursor, Codex, Orca).
+    /// Encrypts/decrypts #zk= AES-256-GCM links locally and proxies remote MCP tools.
+    Mcp {
+        /// Base URL of the copypaste server.
+        #[arg(long, env = HOST_ENV, default_value = DEFAULT_HOST)]
+        host: String,
+        /// Read the write or scoped bearer token from an owner-only file.
+        /// Falls back to COPYPASTE_AUTH_TOKEN when set. Never accepted in argv.
+        #[arg(long, value_name = "PATH")]
+        auth_token_file: Option<PathBuf>,
+    },
     /// Config file management
     Config {
         #[command(subcommand)]
@@ -176,6 +187,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 println!("{url}");
             }
+            Ok(())
+        }
+        Command::Mcp {
+            host,
+            auth_token_file,
+        } => {
+            let base_url = validated_base_url(&host)?;
+            let auth_token = load_secret(
+                auth_token_file.as_deref(),
+                "COPYPASTE_AUTH_TOKEN",
+                "Auth token",
+                4096,
+            )?;
+            let bridge = copypaste::mcp_bridge::McpBridge::new(base_url, auth_token)?;
+            let stdin = io::stdin();
+            let stdout = io::stdout();
+            bridge.serve_stdio(stdin.lock(), stdout.lock())?;
             Ok(())
         }
         Command::Send(args) => {

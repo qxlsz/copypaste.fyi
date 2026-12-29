@@ -9,6 +9,7 @@ use utoipa::ToSchema;
 
 use crate::server::attestation::AttestationRequest;
 use crate::server::blockchain::{AnchorManifest, AnchorReceipt};
+use crate::server::typed_content::{TypedBundle, TypedBundleFile};
 
 #[derive(Serialize, Deserialize, Clone, ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -36,6 +37,13 @@ pub struct CreatePasteResponse {
     pub revoke_token: Option<String>,
     #[serde(default, skip_serializing_if = "crate::bool_is_false")]
     pub zero_knowledge: bool,
+    /// Ephemeral single-use claim code (`CP-XXXX-XXXX`) when `claim_code: true` was requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_code_expires_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, ToSchema)]
@@ -85,6 +93,10 @@ pub struct PasteViewResponse {
     pub zero_knowledge: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time_lock: Option<PasteTimeLockInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle: Option<TypedBundle>,
 }
 
 #[derive(Serialize, Deserialize, ToSchema)]
@@ -227,6 +239,19 @@ pub struct CreatePasteRequest {
     /// When `true`, `content` is an opaque client-encrypted zero-knowledge envelope.
     #[serde(default)]
     pub zero_knowledge: bool,
+    /// Optional ephemeral single-use claim code (`CP-XXXX-XXXX`, default 10m TTL).
+    #[serde(default)]
+    pub claim_code: bool,
+    /// Optional claim code TTL in seconds (60..=3600, default 600).
+    #[serde(default)]
+    pub claim_code_ttl_seconds: Option<u64>,
+    /// Optional semantic MIME type (`text/plain`, `text/x-diff`, `application/json`,
+    /// `text/x-ansi-log`, `text/markdown`, `application/vnd.copypaste.bundle+json`).
+    #[serde(default, alias = "kind")]
+    pub content_type: Option<String>,
+    /// Optional multi-file typed bundle items (`application/vnd.copypaste.bundle+json`).
+    #[serde(default)]
+    pub files: Option<Vec<TypedBundleFile>>,
 }
 
 /// Hardened public create schema. Disabled legacy feature fields remain in the
@@ -249,6 +274,38 @@ pub struct CreatePasteApiSchema {
     pub short_link: Option<bool>,
     /// True when `content` is an opaque client-side zero-knowledge encrypted envelope.
     pub zero_knowledge: Option<bool>,
+    /// Request an optional short single-use ephemeral claim code (`CP-XXXX-XXXX`).
+    pub claim_code: Option<bool>,
+    /// Claim code TTL in seconds (60..=3600, default 600).
+    pub claim_code_ttl_seconds: Option<u64>,
+    /// Semantic MIME content type.
+    pub content_type: Option<String>,
+    /// Typed multi-file bundle items.
+    pub files: Option<Vec<TypedBundleFile>>,
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaimPasteRequest {
+    pub code: String,
+    /// Optional decryption key (prefer `X-Paste-Key` header; never put keys in URLs).
+    #[serde(default)]
+    pub key: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Default, ToSchema)]
+#[serde(default, rename_all = "camelCase")]
+pub struct MintClaimCodeRequest {
+    #[serde(default, alias = "ttl_seconds")]
+    pub ttl_seconds: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MintClaimCodeResponse {
+    pub id: String,
+    pub claim_code: String,
+    pub expires_at: i64,
 }
 
 /// Request body for `PUT /api/pastes/{id}` (update live paste content).

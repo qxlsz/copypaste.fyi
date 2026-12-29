@@ -11,6 +11,7 @@ use thiserror::Error;
 use tokio::sync::{Mutex as AsyncMutex, RwLock};
 use utoipa::ToSchema;
 
+pub mod mcp_bridge;
 pub mod server;
 pub mod storage;
 
@@ -213,7 +214,7 @@ pub struct PasteMetadata {
         skip_serializing_if = "crate::bool_is_false"
     )]
     pub is_zero_knowledge: bool,
-    /// Optional semantic or MIME content type hint.
+    /// Optional semantic MIME content type (e.g. `text/x-diff`, `application/vnd.copypaste.bundle+json`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_type: Option<String>,
     /// Coarse client surface label (e.g. "web", "mcp", "cli", "api").

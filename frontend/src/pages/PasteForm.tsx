@@ -26,7 +26,7 @@ import {
   Trash2,
 } from "lucide-react";
 
-import { ApiError, createPaste, createPasteAlias, revokePaste } from "../api/client";
+import { ApiError, createPaste, createPasteAlias, mintClaimCode, revokePaste } from "../api/client";
 import type { CreatePastePayload, EncryptionAlgorithm, PasteFormat } from "../api/types";
 import { MonacoEditor } from "../components/editor/MonacoEditor";
 import AgentWorkspace from "../components/AgentWorkspace";
@@ -178,6 +178,9 @@ export const PasteFormPage = () => {
   const [shortShareUrl, setShortShareUrl] = useState<string | null>(null);
   const [createdPasteId, setCreatedPasteId] = useState<string | null>(null);
   const [isMintingShort, setIsMintingShort] = useState(false);
+  const [claimCode, setClaimCode] = useState<string | null>(null);
+  const [isMintingClaim, setIsMintingClaim] = useState(false);
+  const [claimCopied, setClaimCopied] = useState(false);
   const [sharing, setSharing] = useState(false);
   const [isCopying, setIsCopying] = useState(false);
   const [copyStatus, setCopyStatus] = useState("");
@@ -365,6 +368,7 @@ export const PasteFormPage = () => {
         format: resolvedFormat,
         retention_minutes: retentionMinutes ? Number(retentionMinutes) : undefined,
         burn_after_reading: burnAfterReading || undefined,
+        claim_code: agentMode || undefined,
       };
 
       if (encryptionMode === "server_side" && encryption !== "none") {
@@ -411,6 +415,8 @@ export const PasteFormPage = () => {
       setShareLink(result.shareableUrl);
       setCreatedPasteId(result.id);
       setShortShareUrl(result.shortUrl ?? null);
+      setClaimCode(result.claimCode ?? null);
+      setClaimCopied(false);
       // Only plain links auto-copy. Receipts, separate keys, and passphrase ZK require a gesture.
       if (usedServerEncryption === "none" && !result.zkPassphraseUsed) {
         void copyLink(result.shareableUrl, false);
@@ -629,6 +635,33 @@ export const PasteFormPage = () => {
     }
   };
 
+  const handleMintClaimCode = async () => {
+    if (!createdPasteId || claimCode) return;
+    try {
+      setIsMintingClaim(true);
+      const minted = await mintClaimCode(createdPasteId);
+      setClaimCode(minted.claimCode);
+      setClaimCopied(false);
+      toast.success("Claim code ready (10m · single-use)");
+    } catch {
+      toast.error("Unable to mint a claim code.");
+    } finally {
+      setIsMintingClaim(false);
+    }
+  };
+
+  const handleCopyClaimCode = async () => {
+    if (!claimCode) return;
+    try {
+      await navigator.clipboard.writeText(claimCode);
+      setClaimCopied(true);
+      setCopyStatus("Claim code copied");
+      window.setTimeout(() => setClaimCopied(false), 2400);
+    } catch {
+      setIssue("Could not copy the claim code. Copy it manually.");
+    }
+  };
+
   const copyLink = async (url: string, selectOnFailure = true) => {
     setIssue("");
     setIsCopying(true);
@@ -733,6 +766,8 @@ export const PasteFormPage = () => {
     setShareLink(null);
     setShortShareUrl(null);
     setCreatedPasteId(null);
+    setClaimCode(null);
+    setClaimCopied(false);
     setCopyStatus("");
     setIssue("");
     setPasteEncryption("none");
@@ -927,6 +962,45 @@ export const PasteFormPage = () => {
                   >
                     <Link2 className="h-4 w-4" aria-hidden="true" />
                     {isMintingShort ? "Making short link…" : "Make short link"}
+                  </button>
+                )}
+                {claimCode ? (
+                  <div className="flex min-h-12 min-w-52 flex-1 items-center gap-2 rounded-md bg-muted px-3 sm:min-h-11">
+                    <div className="min-w-0 flex-1">
+                      <span className="block text-[11px] uppercase tracking-wider text-muted-foreground">
+                        Claim code · 10m single-use
+                      </span>
+                      <code
+                        data-testid="claim-code-value"
+                        className="block truncate font-mono text-sm font-semibold tracking-wider text-text"
+                      >
+                        {claimCode}
+                      </code>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyClaimCode()}
+                      className="inline-flex h-9 items-center justify-center gap-1.5 rounded-md bg-surface px-2.5 text-xs font-medium text-text shadow-soft"
+                      aria-label="Copy claim code"
+                    >
+                      {claimCopied ? (
+                        <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                      ) : (
+                        <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                      )}
+                      {claimCopied ? "Copied" : "Copy"}
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => void handleMintClaimCode()}
+                    disabled={isMintingClaim || !createdPasteId}
+                    className="inline-flex h-12 items-center justify-center gap-2 rounded-md bg-muted px-3 text-sm text-text disabled:opacity-60 sm:h-11"
+                    aria-label="Get claim code"
+                  >
+                    <Braces className="h-4 w-4" aria-hidden="true" />
+                    {isMintingClaim ? "Minting code…" : "Claim code"}
                   </button>
                 )}
               </div>

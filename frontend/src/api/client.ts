@@ -2,6 +2,7 @@ import type {
   CreatePastePayload,
   CreatePasteResponse,
   RevokePasteResponse,
+  MintClaimCodeResponse,
   StatsSummary,
   AuthChallengeResponse,
   UserPasteListResponse,
@@ -221,6 +222,16 @@ export const revokePaste = async (
   return jsonFetch<RevokePasteResponse>(url, {
     ...guardedApiHeaderOptions(url, { "X-Revoke-Token": revokeToken }),
     method: "DELETE",
+  });
+};
+
+export const mintClaimCode = async (id: string): Promise<MintClaimCodeResponse> => {
+  if (!/^[A-Za-z0-9_-]+$/u.test(id)) {
+    throw new Error("Invalid paste id");
+  }
+  return jsonFetch<MintClaimCodeResponse>(`${API_BASE}/pastes/${id}/claim-code`, {
+    method: "POST",
+    body: "{}",
   });
 };
 

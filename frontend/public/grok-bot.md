@@ -5,16 +5,17 @@ Read only with explicit permission to consume a one-time paste. Never prefetch. 
 ## Send
 POST /api/pastes
 Content-Type: application/json
-{"content":"sample","format":"plain_text","retention_minutes":15}
+{"content":"sample","format":"plain_text","retention_minutes":15,"claim_code":true}
 
-Use the returned id for reads. Resolve shareableUrl against the trusted host.
+Use the returned id for reads (or claimCode with POST /api/claim). Resolve shareableUrl against the trusted host.
 
-Closed instances: header X-CopyPaste-Write-Token.
+Closed instances: header X-CopyPaste-Write-Token or a scoped Bearer token minted via POST /api/tokens.
 
-## Read
+## Read & Claim
 GET /api/pastes/{id}
+POST /api/claim {"code":"CP-XXXX-XXXX"}
 Encrypted reads require X-Paste-Key. For a private v1 receipt verify the trusted origin and exact /api/pastes/{id} path of get. Send only headers["X-Paste-Key"] without redirects.
-Read content from the JSON response. A successful read consumes a burn_after_reading paste.
+Read content (and optional structured bundle) from the JSON response. A successful read consumes a burn_after_reading paste and burns a claim code.
 
 Share /p/{id} with people. The page asks before a one-time read. Direct API and raw GETs and MCP read_paste can consume it. Never prefetch or retry a read automatically.
 
@@ -33,14 +34,14 @@ Cookbook: https://github.com/qxlsz/copypaste.fyi/blob/main/docs/self-host.md
 
 ## Connector
 
-Use https://www.copypaste.fyi/mcp for the hosted service. On a self-hosted instance resolve /mcp against that trusted origin. Closed hosts require X-CopyPaste-Write-Token on every MCP POST.
+Use https://www.copypaste.fyi/mcp for the hosted service. On a self-hosted instance resolve /mcp against that trusted origin. Closed hosts require X-CopyPaste-Write-Token or a scoped Bearer token on every MCP request.
 
 Grok: grok.com/connectors → New Connector → Custom → https://YOUR_HOST/mcp
+Local ZK stdio bridge: `copypaste mcp --host https://YOUR_HOST`
 
-Use tools/list for create_paste, read_paste, mint_alias and health.
-Supply a private key argument to both create and read for server-side AES-256-GCM.
-Use a trusted client that keeps tool arguments private. Otherwise use the HTTP API. Keep the key separately.
-Check error and result.isError first. Use result.structuredContent (id and url on create, content on read) or result.content[0].text (JSON on create, text on read).
+Use tools/list for create_paste, read_paste, claim_paste, mint_alias, create_channel, post_channel, read_channel and health.
+Supply a private key argument to both create and read for server-side AES-256-GCM, or use create_zk_paste / read_zk_paste in `copypaste mcp` for local zero-knowledge #zk= links.
+Check error and result.isError first. Use result.structuredContent or result.content[0].text.
 
 ## Rules
 - Type → Get link → share. There is no public listing.
@@ -48,4 +49,3 @@ Check error and result.isError first. Use result.structuredContent (id and url o
 - Never put tokens, keys or private receipts in argv, URLs, prompts or logs.
 - Discovery: /.well-known/copypaste.json
 - Long form: /llms.txt
-
