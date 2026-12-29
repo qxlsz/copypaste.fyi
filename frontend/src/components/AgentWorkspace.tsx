@@ -2,12 +2,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowUpRight,
   ArrowRight,
-  Braces,
-  Cable,
   Check,
   Copy,
-  KeyRound,
-  LockKeyhole,
   Terminal,
   TriangleAlert,
 } from "lucide-react";
@@ -98,10 +94,7 @@ function Connect() {
   const sample = examples(window.location.origin)[protocol];
   return (
     <section aria-labelledby="aw-connect">
-      <h2 id="aw-connect">
-        <Cable />
-        Connect a client
-      </h2>
+      <h2 id="aw-connect">Connect a client</h2>
       <div role="tablist" aria-label="Connection method">
         {protocols.map((name, i) => (
           <button
@@ -205,16 +198,12 @@ function Reader() {
   }
   return (
     <section aria-labelledby="aw-reader">
-      <h2 id="aw-reader">
-        <KeyRound />
-        Read a receipt
-      </h2>
+      <h2 id="aw-reader">Read a receipt</h2>
       <p>
         Paste private JSON from this site’s composer or CLI. Validation stays in
         this tab.
       </p>
       <div className="aw-input">
-        <Braces size={22} />
         <textarea
           ref={field}
           aria-label="Private receipt JSON"
@@ -282,31 +271,9 @@ export default function AgentWorkspace({
 }) {
   return (
     <div className="agent-workspace">
-      <div className="aw-hero">
-        <svg
-          aria-hidden="true"
-          className="aw-traces"
-          viewBox="0 0 300 150"
-          fill="none"
-          stroke="currentColor"
-        >
-          {[0, 1, 2, 3, 4].map((i) => (
-            <g key={i} transform={`translate(${i * 10} ${i * 12})`}>
-              <path d="M0 88h60l52-52h60l32 32h80" />
-              <circle cx="112" cy="36" r="4" fill="currentColor" />
-              <circle cx="60" cy="88" r="3" fill="currentColor" />
-            </g>
-          ))}
-        </svg>
-        <div>
-          <h1>Agent handoff</h1>
-          <p>
-            Create a paste with server-side encryption. The receipt includes the
-            key, so share it only with a trusted agent.
-          </p>
-        </div>
+      <div className="aw-heading">
+        <h1>Agent handoff</h1>
         <button type="button" className="aw-primary" onClick={onCompose}>
-          <LockKeyhole />
           Prepare agent paste
           <ArrowRight />
         </button>

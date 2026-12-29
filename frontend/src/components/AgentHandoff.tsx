@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Bot, Check, Copy } from "lucide-react";
+import { Check, Copy } from "lucide-react";
 import { agentReceipt } from "../lib/agent";
 import { OpenWithAgents } from "./OpenWithAgents";
 import type { OpenAgentId } from "../lib/openAgents";
@@ -35,7 +35,6 @@ export function AgentHandoff({ url, secret, algorithm, suggested, burn, primary 
     <section className="handoff" aria-label="AI agent handoff">
       <div className="flex flex-wrap items-center gap-2">
         <h2 className="flex items-center gap-2 text-base font-semibold">
-          <Bot size={20} className="text-accent" />
           AI agent
         </h2>
         <button

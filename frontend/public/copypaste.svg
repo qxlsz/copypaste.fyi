@@ -1,5 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36" color="#1c1b18" role="img" aria-label="copypaste.fyi">
-  <style>@media (prefers-color-scheme: dark) { svg { color: #ece8df } .middle { fill: #60efd2 } }</style>
-  <rect class="middle" x="-8.375" y="-8.375" width="16.75" height="16.75" rx="1.5" transform="translate(18 24) scale(1.4 .87) rotate(45)" fill="#00725e" />
-  <rect x="-8.375" y="-8.375" width="16.75" height="16.75" rx="1.5" transform="translate(18 11) scale(1.4 .87) rotate(45)" fill="currentColor" />
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-3 -3 35 35" role="img" aria-label="copypaste.fyi">
+  <rect x="-3" y="-3" width="35" height="35" rx="6" fill="#111214"/>
+  <path d="M12 7H9a6 6 0 0 0 0 12h3M16 24V7h4a6 6 0 0 1 0 12h-4" fill="none" stroke="#eff0f2" stroke-width="3.5"/>
 </svg>

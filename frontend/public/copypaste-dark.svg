@@ -1,4 +1,3 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36" color="#ece8df" role="img" aria-label="copypaste.fyi">
-  <rect class="middle" x="-8.375" y="-8.375" width="16.75" height="16.75" rx="1.5" transform="translate(18 24) scale(1.4 .87) rotate(45)" fill="#60efd2" />
-  <rect x="-8.375" y="-8.375" width="16.75" height="16.75" rx="1.5" transform="translate(18 11) scale(1.4 .87) rotate(45)" fill="currentColor" />
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 29 29" role="img" aria-label="copypaste.fyi">
+  <path d="M12 7H9a6 6 0 0 0 0 12h3M16 24V7h4a6 6 0 0 1 0 12h-4" fill="none" stroke="#eff0f2" stroke-width="3.5"/>
 </svg>

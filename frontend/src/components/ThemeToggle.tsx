@@ -1,3 +1,4 @@
+import { Moon, Sun } from "lucide-react";
 import clsx from "clsx";
 
 import { useTheme } from "../theme/ThemeContext";
@@ -19,24 +20,7 @@ export const ThemeToggle = () => {
       aria-label={label}
       title={label}
     >
-      {toLight ? (
-        <svg viewBox="0 0 24 24" className="size-5" aria-hidden="true">
-          <circle cx="12" cy="12" r="4" fill="currentColor" />
-          <path
-            stroke="currentColor"
-            strokeWidth="1.75"
-            strokeLinecap="round"
-            d="M12 3v1.5M12 19.5V21M3 12h1.5M19.5 12H21M5.64 5.64l1.06 1.06M17.3 17.3l1.06 1.06M5.64 18.36l1.06-1.06M17.3 6.7l1.06-1.06"
-          />
-        </svg>
-      ) : (
-        <svg viewBox="0 0 24 24" className="size-5" aria-hidden="true">
-          <path
-            fill="currentColor"
-            d="M16.4 13.2A6.4 6.4 0 0 1 10.8 7.6 6.2 6.2 0 1 0 16.4 13.2Z"
-          />
-        </svg>
-      )}
+      {toLight ? <Sun size={18} /> : <Moon size={17} />}
     </button>
   );
 };

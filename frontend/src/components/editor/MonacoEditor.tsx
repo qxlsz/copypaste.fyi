@@ -63,7 +63,7 @@ const formatToLanguage = (format: PasteFormat): string => {
   }
 };
 
-const prompt = "Type here or paste your code…";
+const prompt = "Type here or paste…";
 
 type EditorModule = typeof import("@monaco-editor/react");
 
@@ -163,13 +163,13 @@ export const MonacoEditor = ({
       inherit: true,
       rules: [
         { token: "keyword", foreground: "86B9FF" },
-        { token: "comment", foreground: "92ADBD" },
+        { token: "comment", foreground: "81858B" },
         { token: "string", foreground: "74EACD" },
       ],
       colors: {
-        "editor.foreground": "#EDF7FF",
-        "editorCursor.foreground": "#60EFD2",
-        "editorLineNumber.foreground": "#92ADBD",
+        "editor.foreground": "#EFF0F2",
+        "editorCursor.foreground": "#A8EBBE",
+        "editorLineNumber.foreground": "#81858B",
         "editor.background": "#00000000",
         "editorGutter.background": "#00000000",
         "minimap.background": "#00000000",
@@ -180,13 +180,13 @@ export const MonacoEditor = ({
       inherit: true,
       rules: [
         { token: "keyword", foreground: "244CB1" },
-        { token: "comment", foreground: "536977" },
+        { token: "comment", foreground: "62656b" },
         { token: "string", foreground: "006B56" },
       ],
       colors: {
-        "editor.foreground": "#102332",
-        "editorCursor.foreground": "#00725E",
-        "editorLineNumber.foreground": "#536977",
+        "editor.foreground": "#1c1d20",
+        "editorCursor.foreground": "#166747",
+        "editorLineNumber.foreground": "#62656b",
         "editor.background": "#FFFFFF00",
         "editorGutter.background": "#FFFFFF00",
         "minimap.background": "#FFFFFF00",
@@ -279,8 +279,10 @@ export const MonacoEditor = ({
       options={{
         ariaLabel: readOnly ? "Paste content" : "Content",
         placeholder: readOnly ? undefined : prompt,
-        fontSize: 16,
-        lineHeight: 26,
+        fontSize: isProseFormat ? 18 : 16,
+        cursorBlinking: "solid",
+        lineDecorationsWidth: isProseFormat ? 0 : 14,
+        lineHeight: 29,
         padding: { top: 18, bottom: 18 },
         fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
         minimap: { enabled: false },
@@ -288,8 +290,8 @@ export const MonacoEditor = ({
         lineNumbers: isProseFormat ? "off" : "on",
         glyphMargin: false,
         folding: false,
-        // Highlight current line in edit mode; skip in read-only view
-        renderLineHighlight: readOnly || isProseFormat ? "none" : "line",
+        renderLineHighlight: "none",
+        bracketPairColorization: { enabled: false },
         overviewRulerBorder: false,
         overviewRulerLanes: 0,
         scrollBeyondLastLine: false,

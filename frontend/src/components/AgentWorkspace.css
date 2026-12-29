@@ -1,80 +1,35 @@
 .agent-workspace {
-  --aw-teal: var(--color-accent);
-  --aw-line: 1px solid var(--color-border);
-  --aw-tint: color-mix(in srgb, var(--aw-teal) 7%, var(--color-surface));
   display: grid;
-  grid-template-columns: minmax(0, 0.88fr) minmax(0, 1.12fr);
+  grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.1fr);
   grid-auto-rows: max-content;
-  gap: 16px;
-  width: min(100%, 1160px);
-  margin: 0 auto;
-  min-height: 0;
+  gap: 44px 7%;
   overflow-y: auto;
-  padding: clamp(16px, 4.5vh, 54px) 32px max(24px, env(safe-area-inset-bottom));
-  color: var(--color-text);
-  font-size: 15px;
-  line-height: 1.5;
-
-  & section,
-  & .aw-hero {
-    min-width: 0;
-    padding: clamp(18px, 2.4vw, 28px);
-    border-radius: 16px;
-    background: var(--color-surface);
-    border: var(--aw-line);
-  }
-  & .aw-hero {
-    position: relative;
-    isolation: isolate;
-    overflow: hidden;
+  padding-block: 5vh max(32px, env(safe-area-inset-bottom));
+  line-height: 1.55;
+  & .aw-heading {
     grid-column: 1/-1;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 18px;
-    background: linear-gradient(
-      115deg,
-      var(--color-surface) 15%,
-      var(--aw-tint)
-    );
-  }
-  & .aw-traces {
-    position: absolute;
-    z-index: -1;
-    width: 36%;
-    right: 13%;
-    color: var(--aw-teal);
-    opacity: 0.24;
-    mask-image: linear-gradient(90deg, transparent, #000 45%, transparent);
+    border-bottom: 1px solid var(--color-border);
+    padding-bottom: 20px;
+    gap: 12px;
+    flex-wrap: wrap;
   }
   & h1,
   & h2 {
-    font-weight: 650;
+    font-weight: 600;
     letter-spacing: -0.035em;
-    line-height: 1.18;
   }
   & h1 {
-    font-family: "Avenir Next", "Segoe UI", system-ui, sans-serif;
-    font-size: clamp(28px, 4vw, 38px);
+    font-size: 23px;
   }
   & h2 {
-    font-size: 22px;
-    display: flex;
-    gap: 10px;
-    align-items: center;
-  }
-  & h2 svg,
-  & a,
-  & .aw-input svg {
-    color: var(--aw-teal);
+    font-size: 18px;
   }
   & p {
-    margin: 14px 0;
+    margin: 16px 0;
     color: var(--color-muted-foreground);
-  }
-  & .aw-hero p {
-    margin: 8px 0 0;
-    max-width: 48ch;
   }
   & button,
   & a,
@@ -83,142 +38,108 @@
     align-items: center;
     justify-content: center;
     gap: 8px;
-    font-weight: 600;
+    font-weight: 500;
+    min-height: 44px;
   }
   & button {
-    border-radius: 11px;
-    min-height: 44px;
-    padding: 0 16px;
-    white-space: nowrap;
+    border-radius: 6px;
+    padding-inline: 14px;
     background: var(--color-muted);
   }
   & button:disabled {
     opacity: 0.55;
   }
   & button:enabled:hover {
-    filter: brightness(1.1);
     box-shadow: inset 0 0 0 1px currentColor;
   }
-  & button svg,
-  & a svg {
-    width: 17px;
-    height: 17px;
+  & svg {
+    width: 16px;
+    height: 16px;
+    flex: none;
   }
   & .aw-primary {
-    background: var(--mint);
-    color: #062920;
-    min-height: 48px;
+    background: var(--color-accent);
+    color: var(--color-accent-foreground);
   }
   & .aw-input {
-    display: grid;
     position: relative;
-    place-items: center;
-    border-radius: 14px;
-    border: 1px dashed color-mix(in srgb, var(--aw-teal) 55%, transparent);
-    background: var(--aw-tint);
-    min-height: 142px;
-    padding-top: 32px;
-    color: var(--aw-teal);
-  }
-  & .aw-input svg {
-    position: absolute;
-    top: 28px;
+    background: var(--color-muted);
+    display: flex;
+    align-items: center;
+    min-height: 110px;
+    padding: 16px;
+    overflow-wrap: anywhere;
+    font-family: ui-monospace, Menlo, monospace;
   }
   & textarea {
     position: absolute;
     inset: 0;
     width: 100%;
     height: 100%;
-    padding: 68px 6px 0;
-    border-radius: inherit;
+    padding: 16px;
     border: none;
     resize: none;
     background: transparent;
     font-size: 16px;
-    text-align: center;
+    font-family: inherit;
   }
   & textarea::placeholder {
-    color: var(--aw-teal);
-    opacity: 1;
+    color: var(--color-muted-foreground);
   }
   & textarea:disabled {
     visibility: hidden;
   }
-  & #aw-warning {
-    display: flex;
-    align-items: flex-start;
-    gap: 8px;
-    font-size: 14px;
-    color: var(--color-text);
-  }
-  & #aw-warning svg {
-    flex: none;
-    margin-top: 2px;
-  }
+  & #aw-warning,
   & .aw-actions,
   & [role="tablist"],
   & nav,
   & .aw-bar {
     display: flex;
+    align-items: center;
     gap: 8px;
   }
-  & .aw-actions .aw-primary,
-  & [role="tab"] {
-    flex: 1;
-  }
   & [role="tablist"] {
-    padding: 4px;
-    border-radius: 14px;
-    background: var(--color-muted);
-    margin-top: 20px;
+    margin-top: 6px;
+    gap: 24px;
   }
   & [role="tab"] {
-    background: transparent;
-    min-height: 38px;
     padding: 0;
+    background: transparent;
+    color: var(--color-muted-foreground);
+    min-width: 44px;
   }
   & [aria-selected="true"] {
-    color: var(--aw-teal);
-    background: var(--color-surface);
-    box-shadow: var(--shadow-soft);
+    color: var(--color-text);
+    text-decoration: underline;
+    text-underline-offset: 8px;
   }
-  & .aw-code {
-    border-radius: 14px;
-    color: #baf5e9;
-    background: #101f30;
-    font-size: 14px;
+  & .aw-code,
+  .aw-output pre {
+    background: var(--color-muted);
   }
   & .aw-bar {
     justify-content: space-between;
-    align-items: center;
-    padding: 4px 10px 4px 16px;
-    border-bottom: 1px solid #ffffff26;
-    color: #d7e5fb;
-  }
-  & .aw-bar span {
+    padding: 4px 8px 0 16px;
+    color: var(--color-muted-foreground);
     font-size: 13px;
   }
   & .aw-bar button {
-    min-height: 38px;
-    padding: 0 10px;
-    background: #ffffff10;
+    background: transparent;
   }
   & pre {
     white-space: pre-wrap;
     overflow-wrap: anywhere;
     padding: 16px;
-    line-height: 1.5;
     font-size: 13px;
   }
   & nav {
     flex-wrap: wrap;
-    margin-top: 10px;
-    column-gap: 16px;
+    margin-top: 8px;
+    column-gap: 18px;
   }
   & a {
     gap: 3px;
-    font-size: 14px;
-    min-height: 38px;
+    font-size: 13px;
   }
   & a:hover {
     text-decoration: underline;
@@ -227,39 +148,25 @@
     color: var(--color-danger);
   }
   & .aw-code [role="alert"] {
-    color: #ffbfbf;
     padding: 0 16px 16px;
   }
   & .aw-output pre {
     max-height: 320px;
     overflow: auto;
-    background: var(--color-muted);
-    border-radius: 12px;
     user-select: text;
   }
 }
 @media (max-width: 760px) {
   .agent-workspace {
     grid-template-columns: minmax(0, 1fr);
-    padding: 12px 12px max(12px, env(safe-area-inset-bottom));
-    gap: 12px;
-    & .aw-hero {
-      align-items: stretch;
-      flex-direction: column;
-    }
-    & .aw-traces {
-      right: -3%;
-      top: -15px;
-      width: 44%;
-    }
-    & .aw-input {
-      min-height: 114px;
-    }
-    & .aw-input svg {
-      top: 20px;
-    }
-    & textarea {
-      padding-top: 54px;
-    }
+    padding-top: 20px;
+    gap: 26px;
+  }
+  .agent-workspace h1 {
+    font-size: 18px;
+  }
+  .agent-workspace .aw-heading button {
+    font-size: 13px;
+    padding-inline: 10px;
   }
 }

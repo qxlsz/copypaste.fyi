@@ -274,3 +274,37 @@ for (const viewport of [
     });
   });
 }
+
+test("phone keyboard leaves Get link and active privacy settings visible", async ({
+  page,
+}) => {
+  for (const width of [390, 320]) {
+    await page.setViewportSize({ width, height: 844 });
+    await page.goto("/");
+    const editor = page.getByPlaceholder(/Type here/);
+    await editor.fill("private draft");
+    const options = page.getByRole("button", { name: /Options/ });
+    await options.click();
+    await page.getByLabel("Expires in", { exact: true }).selectOption("10");
+    await page.getByRole("switch", { name: "Burn after reading" }).click();
+    await page.getByRole("button", { name: "Encrypt" }).click();
+    await editor.focus();
+    await page.evaluate(() => {
+      Object.defineProperty(window.visualViewport, "height", { value: 370 });
+      window.visualViewport?.dispatchEvent(new Event("resize"));
+    });
+    await expect(options).toContainText("Burn");
+    await expect(options).toContainText("Encrypted");
+    const action = page.getByRole("button", { name: "Get link", exact: true });
+    for (const control of [options, action]) {
+      const bounds = await control.evaluate((el) =>
+        el.getBoundingClientRect().toJSON(),
+      );
+      expect(bounds.left).toBeGreaterThanOrEqual(0);
+      expect(bounds.right).toBeLessThanOrEqual(width);
+      expect(bounds.top).toBeGreaterThanOrEqual(0);
+      expect(bounds.bottom).toBeLessThanOrEqual(370);
+      expect(bounds.height).toBeGreaterThanOrEqual(44);
+    }
+  }
+});

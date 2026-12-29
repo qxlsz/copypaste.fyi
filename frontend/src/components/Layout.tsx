@@ -1,6 +1,6 @@
 import { Suspense, lazy, useMemo, useState } from "react";
 import { Link, NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
-import { Command, Plus, FilePenLine, Bot } from "lucide-react";
+import { Command, Plus, Info } from "lucide-react";
 
 import { Wordmark } from "./BrandMark";
 import { ThemeToggle } from "./ThemeToggle";
@@ -83,8 +83,8 @@ export const Layout = () => {
         </Suspense>
       ) : null}
 
-      <header className="shrink-0 border-b border-border bg-background/80 pt-[env(safe-area-inset-top)] backdrop-blur-md">
-        <div className="app-header relative flex mx-auto h-16 w-full max-w-[1160px] items-center gap-1 px-4 sm:h-[76px] sm:px-8">
+      <header className="shrink-0 pt-[env(safe-area-inset-top)]">
+        <div className="app-header">
           <NavLink
             to="/"
             className="inline-flex items-center text-text"
@@ -95,22 +95,22 @@ export const Layout = () => {
           </NavLink>
           <nav aria-label="Workspace" className="workspace-nav">
             <Link to="/" aria-current={location.pathname === "/" && !agents ? "page" : undefined}>
-              <FilePenLine />
               Paste
             </Link>
             <Link to="/#agents" aria-current={agents ? "page" : undefined}>
-              <Bot />
               Agents
             </Link>
           </nav>
           <nav className="ml-auto flex items-center gap-0.5" aria-label="Primary">
             <NavLink
               to="/about"
-              className="mr-2 hidden rounded-md px-3 py-2 font-medium text-muted-foreground hover:bg-muted aria-[current]:text-accent sm:block"
+              className={iconButtonClasses + " max-sm:hidden"}
+              aria-label="About & self-host"
+              title="About & self-host"
             >
-              About &amp; self-host
+              <Info size={17} />
             </NavLink>
-            {location.pathname !== "/" && (
+            {!isEditorPage && (
               <button
                 type="button"
                 onClick={() => navigate("/")}
