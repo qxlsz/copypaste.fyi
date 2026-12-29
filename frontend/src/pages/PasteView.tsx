@@ -1,10 +1,10 @@
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Braces, Copy, Download, ExternalLink, GitFork, Share2 } from "lucide-react";
 import { toast } from "sonner";
 
-import { ApiError, fetchPaste, rawPasteUrl } from "../api/client";
+import { ApiError, fetchPaste, rawPasteUrl, readOnce } from "../api/client";
 import type { PasteViewResponse } from "../server/types";
 import { MonacoEditor } from "../components/editor/MonacoEditor";
 import { LostPaste } from "../components/LostPaste";
@@ -101,6 +101,9 @@ const parseHashKey = (hash: string): string | undefined => {
   return key ?? undefined;
 };
 
+const isKeyFailure = (cause: unknown) =>
+  cause instanceof ApiError && (cause.code === "key_required" || cause.code === "invalid_key");
+
 const iconActionClasses = "tool";
 
 const useHasExpired = (expiresAt: number | null | undefined): boolean => {
@@ -174,7 +177,12 @@ const EmptyState = ({ title, body }: { title: string; body: string }) => (
 
 export const PasteViewPage = () => {
   const location = useLocation();
-  return <Reader key={location.pathname} />;
+  return (
+    <>
+      <meta name="robots" content="noindex, nofollow, noarchive, nosnippet" />
+      <Reader key={location.pathname} />
+    </>
+  );
 };
 
 function Reader() {
@@ -222,7 +230,7 @@ function Reader() {
     [key, location.key, attempt.number, sensitiveQueryPrefix],
   );
 
-  const { data, isLoading, isError, error } = useQuery({
+  const preview = useQuery({
     enabled: Boolean(id) && suppliedKey === undefined,
     retry: false,
     staleTime: Infinity,
@@ -234,10 +242,41 @@ function Reader() {
     queryFn: () => fetchPaste(id!, key),
   });
 
+  // Consuming requests belong only to the submit event. Query invalidation,
+  // remounts and reconnects must never replay them.
+  const submitted = useRef(false);
+  const [opened, setOpened] = useState<PasteViewResponse | null>();
+  const [opening, setOpening] = useState(false);
+  const [failure, setFailure] = useState<Error>();
+  const data = opened ?? (preview.isSuccess ? preview.data : undefined);
+  const error = failure ?? preview.error;
+  const needsKey = preview.error instanceof ApiError && preview.error.code === "read_once_with_key";
+  const confirmRead = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!id || submitted.current) return;
+    const entered = new FormData(event.currentTarget).get("pasteKey");
+    submitted.current = true;
+    setOpening(true);
+    try {
+      const result = await readOnce(id, needsKey ? String(entered ?? "") : undefined);
+      setOpened((previous) => previous === null ? null : result);
+    } catch (cause) {
+      if (isKeyFailure(cause)) {
+        submitted.current = false;
+      }
+      setFailure(cause instanceof Error ? cause : new Error());
+    } finally {
+      setOpening(false);
+    }
+  };
+
   const clientExpired = useHasExpired(data?.expiresAt);
 
   useEffect(() => {
     const clearSensitiveQuery = () => {
+      // A page restored from the back-forward cache must not redisplay
+      // a consumed body, even when its response arrived after pagehide.
+      if (submitted.current) setOpened(null);
       queryClient.removeQueries({
         queryKey: sensitiveQueryPrefix,
         exact: false,
@@ -308,11 +347,54 @@ function Reader() {
     return <LostPaste />;
   }
 
-  if (isLoading || suppliedKey !== undefined) {
+  if (opened === null) return <LostPaste seed={id} />;
+
+  if (preview.isLoading || opening || suppliedKey !== undefined) {
     return <PasteViewSkeleton />;
   }
 
-  if (isError || !data) {
+  if (!data) {
+    const once = needsKey || (preview.error instanceof ApiError && preview.error.code === "read_once");
+    if (once && (!failure || (needsKey && isKeyFailure(failure)))) {
+      return (
+        <section className="flex min-h-0 flex-1 overflow-auto px-6 py-5">
+          <form className="m-auto w-full max-w-sm space-y-5" onSubmit={confirmRead}>
+            <div className="space-y-2">
+              <h1 className="text-2xl font-medium tracking-tight">One-time paste</h1>
+              <p id="warning" className="leading-relaxed text-muted-foreground">
+                After you open this paste, the link stops working. Save what you need before leaving.
+              </p>
+            </div>
+            {needsKey && (
+              <div className="space-y-2">
+                <label htmlFor="pasteKey">Encryption key</label>
+                <input
+                  type="password"
+                  id="pasteKey"
+                  name="pasteKey"
+                  autoComplete="off"
+                  required
+                  defaultValue={failure ? "" : key}
+                  className="min-h-12 w-full rounded-md bg-surface px-3 font-mono text-base shadow-soft"
+                />
+                {failure && <p role="alert" className="text-danger">That key does not decrypt this paste.</p>}
+              </div>
+            )}
+            <button type="submit" className="primary w-full" aria-describedby="warning">
+              Read once
+            </button>
+          </form>
+        </section>
+      );
+    }
+    if (failure && !(failure instanceof ApiError && failure.status === 404)) {
+      return (
+        <EmptyState
+          title="Could not confirm the read"
+          body="The link may have been used. We didn’t retry the request."
+        />
+      );
+    }
     const message = error instanceof Error ? error.message : "Unknown error";
     const isBackendDown = message.includes("timed out") || message.includes("Failed to fetch");
     const attestationRequired =
@@ -443,7 +525,7 @@ function Reader() {
                 <span>no expiry</span>
               </>
             )}
-            {data.burnAfterReading ? <span className="text-danger">burn</span> : null}
+            {data.burnAfterReading ? <span className="text-danger">link used</span> : null}
             {data.encryption.requiresKey ? (
               <span>
                 {formatEncryption(data.encryption.requiresKey, data.encryption.algorithm)}
@@ -479,15 +561,17 @@ function Reader() {
               <Download className="h-4 w-4" aria-hidden="true" />{" "}
               <span className="max-sm:sr-only">Download</span>
             </button>
-            <button
-              type="button"
-              onClick={handleShare}
-              className={iconActionClasses}
-              aria-label="Share link"
-              title="Share"
-            >
-              <Share2 className="h-4 w-4" aria-hidden="true" /> Share
-            </button>
+            {!data.burnAfterReading && (
+              <button
+                type="button"
+                onClick={handleShare}
+                className={iconActionClasses}
+                aria-label="Share link"
+                title="Share"
+              >
+                <Share2 className="h-4 w-4" aria-hidden="true" /> Share
+              </button>
+            )}
             <button
               type="button"
               onClick={handleFork}
@@ -509,7 +593,7 @@ function Reader() {
               </button>
             )}
           </div>
-          {data.encryption.requiresKey && (
+          {!data.burnAfterReading && data.encryption.requiresKey && (
             <p className="px-4 pb-2 text-xs text-muted-foreground">
               Shared links require the separate key.
             </p>

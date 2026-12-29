@@ -16,6 +16,7 @@ pub fn layout(title: &str, body: String) -> String {
 <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex, nofollow, noarchive, nosnippet" />
     <title>{title}</title>
     <link rel="stylesheet" href="/static/view.css" />
 </head>
@@ -275,6 +276,35 @@ pub fn render_attestation_prompt(
             error = error,
             inputs = form_inputs,
             id = encode_safe(id),
+        ),
+    )
+}
+
+pub fn render_once(id: &str, encrypted: bool, invalid: bool) -> String {
+    let field = if encrypted {
+        r#"<label for="key">Encryption key</label>
+        <input type="password" id="key" name="key" autocomplete="off" required />"#
+    } else {
+        ""
+    };
+    let error = if invalid {
+        r#"<p role="alert">That key does not decrypt this paste.</p>"#
+    } else {
+        ""
+    };
+    layout(
+        "copypaste.fyi | Shared paste",
+        format!(
+            r#"<section class="notice">
+    <h2>One-time paste</h2>
+    <p id="warning">After you open this paste, the link stops working. Save what you need before leaving.</p>
+    <form method="post" action="/p/{}">
+        {field}
+        {error}
+        <button type="submit" name="read" value="once" aria-describedby="warning">Read once</button>
+    </form>
+</section>"#,
+            encode_safe(id)
         ),
     )
 }

@@ -75,7 +75,7 @@ pub(super) fn allowed_request_origin(request: &Request<'_>) -> Option<String> {
         .then_some(normalized)
 }
 
-fn is_generated_paste_id(segment: &str) -> bool {
+pub(super) fn is_generated_paste_id(segment: &str) -> bool {
     let slug_parts: Vec<_> = segment.split('-').collect();
     let is_readable_slug = slug_parts.len() == 3
         && !slug_parts[0].is_empty()

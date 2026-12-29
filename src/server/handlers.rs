@@ -276,6 +276,13 @@ fn build_rocket_with_components(
                 update_api,
                 finalize_api,
                 anchor_api,
+                head_share,
+                head_legacy,
+                head_raw,
+                head_api,
+                head_preview,
+                preview_api,
+                read_api,
                 show_api,
                 show_share,
                 show_share_post,
@@ -1215,6 +1222,72 @@ impl<'r> FromRequest<'r> for PasteKeyHeader {
     }
 }
 
+// Rocket otherwise dispatches HEAD to GET and only then strips the body.
+#[rocket::head("/p/<_id>")]
+fn head_share(_id: &str) -> Status {
+    Status::NoContent
+}
+
+// Forward unrelated single-segment paths (including /health and /mcp)
+// to Rocket's normal HEAD handling.
+struct LegacyId;
+
+impl<'r> rocket::request::FromParam<'r> for LegacyId {
+    type Error = ();
+
+    fn from_param(id: &'r str) -> Result<Self, Self::Error> {
+        super::cors::is_generated_paste_id(id)
+            .then_some(Self)
+            .ok_or(())
+    }
+}
+
+#[rocket::head("/<_id>")]
+fn head_legacy(_id: LegacyId) -> Status {
+    Status::NoContent
+}
+
+#[rocket::head("/raw/<_id>")]
+fn head_raw(_id: &str) -> Status {
+    Status::NoContent
+}
+
+#[rocket::head("/api/pastes/<_id>")]
+fn head_api(_id: &str) -> Status {
+    Status::NoContent
+}
+
+#[rocket::head("/api/pastes/<_id>/preview")]
+fn head_preview(_id: &str) -> Status {
+    Status::NoContent
+}
+
+enum ReadIntent {
+    Preview,
+    Read,
+}
+
+// Older SPA bundles used the consuming GET with this header. Treat those
+// requests as previews during rollout. Receipt readers use plain GET.
+#[rocket::async_trait]
+impl<'r> FromRequest<'r> for ReadIntent {
+    type Error = ();
+
+    async fn from_request(req: &'r Request<'_>) -> Outcome<Self, Self::Error> {
+        Outcome::Success(
+            if req
+                .headers()
+                .get("X-Requested-With")
+                .any(|v| v.eq_ignore_ascii_case("XMLHttpRequest"))
+            {
+                Self::Preview
+            } else {
+                Self::Read
+            },
+        )
+    }
+}
+
 /// Fetch a paste as JSON.
 ///
 /// Send the decryption key in X-Paste-Key. A successful read consumes a
@@ -1231,6 +1304,7 @@ impl<'r> FromRequest<'r> for PasteKeyHeader {
         (status = 401, description = "Key required", body = ApiError),
         (status = 403, description = "Invalid key", body = ApiError),
         (status = 404, description = "Paste not found, burned, or expired", body = ApiError),
+        (status = 409, description = "Browser preview requires a deliberate read", body = ApiError),
         (status = 423, description = "Outside the time-lock window", body = ApiError),
         (status = 429, description = "Read rate limit exceeded"),
         (status = 503, description = "Paste storage unavailable", body = ApiError),
@@ -1247,7 +1321,78 @@ async fn show_api(
     query: PasteViewQuery,
     key_header: PasteKeyHeader,
     onion: OnionAccess,
+    intent: ReadIntent,
     _rate: ReadRateLimit,
+) -> Result<Json<PasteViewResponse>, (Status, Json<ApiError>)> {
+    show_api_core(
+        store, http, features, blocked, id, query, key_header, onion, intent,
+    )
+    .await
+}
+
+#[get("/api/pastes/<id>/preview")]
+#[allow(clippy::too_many_arguments)]
+async fn preview_api(
+    store: &State<SharedPasteStore>,
+    http: &State<WebhookClient>,
+    features: &State<FeaturePolicy>,
+    blocked: &State<BlockedPasteIds>,
+    id: String,
+    key_header: PasteKeyHeader,
+    onion: OnionAccess,
+    _rate: ReadRateLimit,
+) -> Result<Json<PasteViewResponse>, (Status, Json<ApiError>)> {
+    show_api_core(
+        store,
+        http,
+        features,
+        blocked,
+        id,
+        PasteViewQuery::default(),
+        key_header,
+        onion,
+        ReadIntent::Preview,
+    )
+    .await
+}
+
+#[post("/api/pastes/<id>/read", format = "json")]
+#[allow(clippy::too_many_arguments)]
+async fn read_api(
+    store: &State<SharedPasteStore>,
+    http: &State<WebhookClient>,
+    features: &State<FeaturePolicy>,
+    blocked: &State<BlockedPasteIds>,
+    id: String,
+    key_header: PasteKeyHeader,
+    onion: OnionAccess,
+    _rate: ReadRateLimit,
+) -> Result<Json<PasteViewResponse>, (Status, Json<ApiError>)> {
+    show_api_core(
+        store,
+        http,
+        features,
+        blocked,
+        id,
+        PasteViewQuery::default(),
+        key_header,
+        onion,
+        ReadIntent::Read,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn show_api_core(
+    store: &State<SharedPasteStore>,
+    http: &State<WebhookClient>,
+    features: &State<FeaturePolicy>,
+    blocked: &State<BlockedPasteIds>,
+    id: String,
+    query: PasteViewQuery,
+    key_header: PasteKeyHeader,
+    onion: OnionAccess,
+    intent: ReadIntent,
 ) -> Result<Json<PasteViewResponse>, (Status, Json<ApiError>)> {
     if request_or_canonical_blocked(blocked, store, &id).await {
         return Err(to_api_err(Status::NotFound, "Paste not found".to_string()));
@@ -1322,6 +1467,18 @@ async fn show_api(
                 return Err((Status::Unauthorized, Json(ApiError::new(code, message))));
             }
         }
+    }
+
+    if paste.burn_after_reading && matches!(intent, ReadIntent::Preview) {
+        let code = if matches!(paste.content, StoredContent::Plain { .. }) {
+            "read_once"
+        } else {
+            "read_once_with_key"
+        };
+        return Err((
+            Status::Conflict,
+            Json(ApiError::new(code, "Confirm this one-time read")),
+        ));
     }
 
     let text = match decrypt_content(&paste.content, key.as_deref()) {
@@ -1516,7 +1673,7 @@ fn authenticated_owner(auth: &RequireWriteAuth) -> Option<String> {
         ("X-Paste-Key" = Option<String>, Header, description = "Decryption key for encrypted pastes"),
     ),
     responses(
-        (status = 200, description = "Paste rendered as HTML", content_type = "text/html"),
+        (status = 200, description = "HTML view or non-consuming one-time prompt", content_type = "text/html"),
         (status = 401, description = "Key required"),
         (status = 403, description = "Forbidden"),
         (status = 404, description = "Paste not found"),
@@ -1537,7 +1694,44 @@ async fn show_share(
     onion: OnionAccess,
     _rate: ReadRateLimit,
 ) -> Result<(Status, content::RawHtml<String>), Status> {
-    show_html_core(store, http, features, blocked, id, query, key_header, onion).await
+    show_html_core(
+        store,
+        http,
+        features,
+        blocked,
+        id,
+        query,
+        key_header,
+        onion,
+        ReadIntent::Preview,
+    )
+    .await
+}
+
+#[derive(rocket::FromForm)]
+struct ReadForm {
+    read: Option<String>,
+    key: Option<String>,
+    code: Option<String>,
+    attest: Option<String>,
+}
+
+impl ReadForm {
+    fn intent(&self) -> ReadIntent {
+        if self.read.as_deref() == Some("once") {
+            ReadIntent::Read
+        } else {
+            ReadIntent::Preview
+        }
+    }
+
+    fn query(self) -> PasteViewQuery {
+        PasteViewQuery {
+            key: self.key,
+            code: self.code,
+            attest: self.attest,
+        }
+    }
 }
 
 #[post("/p/<id>", data = "<form>")]
@@ -1548,20 +1742,22 @@ async fn show_share_post(
     features: &State<FeaturePolicy>,
     blocked: &State<BlockedPasteIds>,
     id: String,
-    form: Form<PasteViewQuery>,
+    form: Form<ReadForm>,
     key_header: PasteKeyHeader,
     onion: OnionAccess,
     _rate: ReadRateLimit,
 ) -> Result<(Status, content::RawHtml<String>), Status> {
+    let intent = form.intent();
     show_html_core(
         store,
         http,
         features,
         blocked,
         id,
-        form.into_inner(),
+        form.into_inner().query(),
         key_header,
         onion,
+        intent,
     )
     .await
 }
@@ -1580,7 +1776,18 @@ async fn show(
     onion: OnionAccess,
     _rate: ReadRateLimit,
 ) -> Result<(Status, content::RawHtml<String>), Status> {
-    show_html_core(store, http, features, blocked, id, query, key_header, onion).await
+    show_html_core(
+        store,
+        http,
+        features,
+        blocked,
+        id,
+        query,
+        key_header,
+        onion,
+        ReadIntent::Preview,
+    )
+    .await
 }
 
 #[post("/<id>", data = "<form>")]
@@ -1591,20 +1798,22 @@ async fn show_post(
     features: &State<FeaturePolicy>,
     blocked: &State<BlockedPasteIds>,
     id: String,
-    form: Form<PasteViewQuery>,
+    form: Form<ReadForm>,
     key_header: PasteKeyHeader,
     onion: OnionAccess,
     _rate: ReadRateLimit,
 ) -> Result<(Status, content::RawHtml<String>), Status> {
+    let intent = form.intent();
     show_html_core(
         store,
         http,
         features,
         blocked,
         id,
-        form.into_inner(),
+        form.into_inner().query(),
         key_header,
         onion,
+        intent,
     )
     .await
 }
@@ -1619,6 +1828,7 @@ async fn show_html_core(
     query: PasteViewQuery,
     key_header: PasteKeyHeader,
     onion: OnionAccess,
+    intent: ReadIntent,
 ) -> Result<(Status, content::RawHtml<String>), Status> {
     if request_or_canonical_blocked(blocked, store, &id).await {
         return Err(Status::NotFound);
@@ -1654,6 +1864,14 @@ async fn show_html_core(
                         ));
                     }
                 }
+            }
+
+            if paste.burn_after_reading && matches!(intent, ReadIntent::Preview) {
+                let encrypted = !matches!(paste.content, StoredContent::Plain { .. });
+                return Ok(html_page(
+                    Status::Ok,
+                    super::render::render_once(&id, encrypted, false),
+                ));
             }
 
             match decrypt_content(&paste.content, key.as_deref()) {
@@ -1715,6 +1933,18 @@ async fn show_html_core(
                     Ok(html_page(
                         Status::Ok,
                         render_paste_view(&id, &view, &text, None),
+                    ))
+                }
+                Err(error) if paste.burn_after_reading => {
+                    let invalid = matches!(error, DecryptError::InvalidKey);
+                    let status = if invalid {
+                        Status::Forbidden
+                    } else {
+                        Status::Unauthorized
+                    };
+                    Ok(html_page(
+                        status,
+                        super::render::render_once(&id, true, invalid),
                     ))
                 }
                 Err(DecryptError::MissingKey) => Ok(html_page(Status::Ok, render_key_prompt(&id))),
@@ -3137,6 +3367,16 @@ mod tests {
 
         let view = client.get(&id).dispatch();
         assert_eq!(view.status(), Status::Ok);
+
+        let html = view.into_string().unwrap();
+        assert!(html.contains("Read once"));
+        assert!(!html.contains("payload"));
+        let opened = client
+            .post(&id)
+            .header(ContentType::Form)
+            .body("read=once")
+            .dispatch();
+        assert!(opened.into_string().unwrap().contains("payload"));
 
         let second = client.get(&id).dispatch();
         assert_eq!(second.status(), Status::NotFound);

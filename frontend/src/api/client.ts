@@ -245,8 +245,17 @@ export const fetchTraffic = async (token: string, signal: AbortSignal) => {
 };
 
 export const fetchPaste = async (id: string, key?: string): Promise<PasteViewResponse> => {
-  const url = `${API_BASE}/pastes/${encodeURIComponent(id)}`;
+  // A distinct path fails closed on older servers that consume GET by default.
+  const url = `${API_BASE}/pastes/${encodeURIComponent(id)}/preview`;
   return jsonFetch<PasteViewResponse>(url, {
+    ...(key ? guardedApiHeaderOptions(url, { "X-Paste-Key": key }) : undefined),
+  });
+};
+
+export const readOnce = async (id: string, key?: string): Promise<PasteViewResponse> => {
+  const url = `${API_BASE}/pastes/${encodeURIComponent(id)}/read`;
+  return jsonFetch<PasteViewResponse>(url, {
+    method: "POST",
     ...(key ? guardedApiHeaderOptions(url, { "X-Paste-Key": key }) : undefined),
   });
 };

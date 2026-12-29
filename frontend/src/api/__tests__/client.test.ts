@@ -7,6 +7,7 @@ import {
   loginWithSignature,
   logoutUser,
   rawPasteUrl,
+  readOnce,
 } from "../client";
 
 const mockFetch = vi.fn();
@@ -279,13 +280,31 @@ describe("sensitive request handling", () => {
 
     const [url, init] = mockFetch.mock.calls[0] as [string, RequestInit];
     const headers = init.headers as Record<string, string>;
-    expect(url).toMatch(/\/pastes\/paste%20id$/u);
+    expect(url).toMatch(/\/pastes\/paste%20id\/preview$/u);
     expect(url).not.toContain("key");
     expect(url).not.toContain("sensitive");
     expect(headers["X-Paste-Key"]).toBe("key?/with sensitive characters");
     expect(init.cache).toBe("no-store");
     expect(init.credentials).toBe("omit");
     expect(init.redirect).toBe("error");
+  });
+
+  it("never falls back to a consuming GET when preview is unavailable", async () => {
+    mockFetch.mockResolvedValueOnce(makeResponse(404, "{}"));
+    await expect(fetchPaste("example")).rejects.toThrow();
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    expect(mockFetch.mock.calls[0][0]).toMatch(/example\/preview$/u);
+  });
+
+  it("submits a one-time read once with a header and no redirects", async () => {
+    mockFetch.mockRejectedValueOnce(new Error("disconnected"));
+    await expect(readOnce("example", "synthetic")).rejects.toThrow();
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    expect(mockFetch).toHaveBeenCalledWith(expect.stringMatching(/example\/read$/u),
+      expect.objectContaining({
+        method: "POST", cache: "no-store", redirect: "error", credentials: "omit",
+        headers: expect.objectContaining({ "X-Paste-Key": "synthetic" }),
+      }));
   });
 
   it("omits X-Paste-Key when no key is supplied", async () => {

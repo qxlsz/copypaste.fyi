@@ -78,6 +78,7 @@ main {
 }
 
 .notice button {
+    min-height: 44px;
     background: #2563eb;
     border: none;
     border-radius: 999px;
