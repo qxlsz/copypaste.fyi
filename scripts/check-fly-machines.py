@@ -65,7 +65,7 @@ def extract_toml_app_mounts(target):
     if raw_mounts is None:
         return []
     entries = raw_mounts if isinstance(raw_mounts, list) else [raw_mounts]
-    destinations = []
+    mounts = []
     for entry in entries:
         if not isinstance(entry, dict):
             raise ValueError
@@ -80,8 +80,8 @@ def extract_toml_app_mounts(target):
         norm_dest = normalize_posix_path(dest)
         if norm_dest is None:
             raise ValueError
-        destinations.append(str(norm_dest))
-    return destinations
+        mounts.append((source.strip(), str(norm_dest)))
+    return mounts
 
 
 def extract_machine_mounts(machine):
@@ -98,18 +98,49 @@ def extract_machine_mounts(machine):
     return destinations
 
 
-def check_sqlite_mounts(target_env, target_mounts, app):
+def check_sqlite_config(target_env, target_mounts):
     if not target_mounts:
         sys.exit(
             "SQLite deployment requires a Fly [mounts] volume for app in fly.toml. "
             "See docs/durable-rollout.md"
         )
+    target_dests = [dest for _, dest in target_mounts]
     target_db = sqlite_path_from_env(target_env)
-    if not target_db or not any(path_within_mount(target_db, m) for m in target_mounts):
+    if not target_db or not any(path_within_mount(target_db, m) for m in target_dests):
         sys.exit(
             "SQLite database path in fly.toml must reside inside a mounted Fly volume. "
             "See docs/durable-rollout.md"
         )
+
+
+def check_sqlite_volumes(volumes, target_mounts, target_region=""):
+    if not isinstance(volumes, list):
+        raise ValueError
+    expected_region = target_region.strip().lower() if isinstance(target_region, str) else ""
+    active = []
+    for vol in volumes:
+        if not isinstance(vol, dict):
+            raise ValueError
+        name = vol.get("name")
+        state = vol.get("state")
+        region = vol.get("region")
+        if not isinstance(name, str) or not isinstance(state, str):
+            raise ValueError
+        if state.strip().lower() != "created":
+            continue
+        if expected_region and (not isinstance(region, str) or region.strip().lower() != expected_region):
+            continue
+        active.append(name.strip())
+    for source, _ in target_mounts:
+        if source not in active:
+            sys.exit(
+                f"SQLite deployment requires Fly volume '{source}' to be provisioned first. "
+                "See docs/durable-rollout.md"
+            )
+
+
+def check_sqlite_mounts(target_env, target_mounts, app):
+    check_sqlite_config(target_env, target_mounts)
     machine_mounts = extract_machine_mounts(app)
     if not machine_mounts:
         sys.exit(
@@ -165,9 +196,18 @@ def main():
         target = tomllib.load(config)
         if not isinstance(target.get("app"), str) or not target["app"].strip():
             raise ValueError
+        target_region = target.get("primary_region", "")
+        if not isinstance(target_region, str):
+            raise ValueError
         target_env = target["env"]
         target_backend = parse_storage(target_env)
         target_mounts = extract_toml_app_mounts(target) if target_backend == "sqlite" else []
+    if target_backend == "sqlite":
+        check_sqlite_config(target_env, target_mounts)
+        vol_result = subprocess.run(
+            ["flyctl", "volumes", "list", "--json"], capture_output=True, check=True, timeout=60
+        )
+        check_sqlite_volumes(json.loads(vol_result.stdout), target_mounts, target_region)
     result = subprocess.run(
         ["flyctl", "machine", "list", "--json"], capture_output=True, check=True, timeout=60
     )

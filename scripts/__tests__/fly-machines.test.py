@@ -47,21 +47,51 @@ SQLITE_APP = machine(
     },
     mounts=[{"volume": "vol_123", "path": "/data"}],
 )
+SQLITE_VOLUMES = [{"id": "vol_123", "name": "copypaste_data", "state": "created", "region": "iad"}]
 VERIFIER = machine("v", "crypto-verifier")
 
 
 class Inventory(unittest.TestCase):
-    def check(self, data, ok=False, phase="pre", config=MEMORY, extra_toml="", status=0):
+    def check(
+        self,
+        data,
+        ok=False,
+        phase="pre",
+        config=MEMORY,
+        extra_toml="",
+        status=0,
+        volumes=None,
+        vol_status=0,
+        region="iad",
+    ):
         with tempfile.TemporaryDirectory() as tmp:
             stub = Path(tmp, "flyctl")
-            stub.write_text('#!/bin/sh\n[ "$*" = "machine list --json" ] || exit 2\n'
-                            'echo "$FIXTURE"\nexit "$STATUS"\n')
+            stub.write_text(
+                '#!/bin/sh\n'
+                'if [ "$*" = "machine list --json" ]; then\n'
+                '  echo "$FIXTURE"\n'
+                '  exit "$STATUS"\n'
+                'elif [ "$*" = "volumes list --json" ]; then\n'
+                '  echo "$VOLUMES"\n'
+                '  exit "$VOL_STATUS"\n'
+                'fi\n'
+                'exit 2\n'
+            )
             stub.chmod(0o700)
-            Path(tmp, "fly.toml").write_text('app = "fixture"\n[env]\n' + config + extra_toml)
+            region_line = f'primary_region = "{region}"\n' if region else ""
+            Path(tmp, "fly.toml").write_text(
+                f'app = "fixture"\n{region_line}[env]\n' + config + extra_toml
+            )
+            vol_payload = SQLITE_VOLUMES if volumes is None else volumes
             result = subprocess.run(
                 [sys.executable, SCRIPT, phase], cwd=tmp, capture_output=True, text=True,
-                env={"PATH": tmp, "STATUS": str(status),
-                     "FIXTURE": data if isinstance(data, str) else json.dumps(data)},
+                env={
+                    "PATH": tmp,
+                    "STATUS": str(status),
+                    "VOL_STATUS": str(vol_status),
+                    "FIXTURE": data if isinstance(data, str) else json.dumps(data),
+                    "VOLUMES": vol_payload if isinstance(vol_payload, str) else json.dumps(vol_payload),
+                },
             )
             self.assertNotIn("sensitive", result.stdout + result.stderr)
             if not ok:
@@ -143,6 +173,49 @@ class Inventory(unittest.TestCase):
                 phase,
                 SQLITE_ENV + 'COPYPASTE_FORCE_MEMORY = "true"\n',
                 SQLITE_MOUNT,
+            )
+            # Missing Fly volume (not provisioned yet) must block cleanly.
+            self.check([SQLITE_APP, VERIFIER], False, phase, SQLITE_ENV, SQLITE_MOUNT, volumes=[])
+            # Wrong volume name, destroyed state, wrong region, or volume lookup error must block.
+            self.check(
+                [SQLITE_APP, VERIFIER],
+                False,
+                phase,
+                SQLITE_ENV,
+                SQLITE_MOUNT,
+                volumes=[{"id": "vol_1", "name": "other_vol", "state": "created", "region": "iad"}],
+            )
+            self.check(
+                [SQLITE_APP, VERIFIER],
+                False,
+                phase,
+                SQLITE_ENV,
+                SQLITE_MOUNT,
+                volumes=[{"id": "vol_1", "name": "copypaste_data", "state": "pending_destroy", "region": "iad"}],
+            )
+            self.check(
+                [SQLITE_APP, VERIFIER],
+                False,
+                phase,
+                SQLITE_ENV,
+                SQLITE_MOUNT,
+                volumes=[{"id": "vol_1", "name": "copypaste_data", "state": "created", "region": "ord"}],
+            )
+            self.check(
+                [SQLITE_APP, VERIFIER],
+                False,
+                phase,
+                SQLITE_ENV,
+                SQLITE_MOUNT,
+                volumes="sensitive",
+            )
+            self.check(
+                [SQLITE_APP, VERIFIER],
+                False,
+                phase,
+                SQLITE_ENV,
+                SQLITE_MOUNT,
+                vol_status=1,
             )
             # Unplanned migration from memory to sqlite must block for operator review.
             self.check([APP, VERIFIER], False, phase, SQLITE_ENV, SQLITE_MOUNT)

@@ -22,7 +22,7 @@ extends it to validate durable SQLite volumes:
 | Target backend in `fly.toml` | `COPYPASTE_FORCE_MEMORY` | App machine count | Additional guard checks |
 |---|---|---|---|
 | `memory` | `true` or `false` | Exactly 1 (`started`, uncordoned, `host_status=ok`) | Blocks multi-machine memory and storage mismatches |
-| `sqlite` | Must be `false` / unset | Exactly 1 (`started`, uncordoned, `host_status=ok`) | Requires Fly `[mounts]` for `app`, attached volume on live machine, and SQLite DB path strictly inside the mount |
+| `sqlite` | Must be `false` / unset | Exactly 1 (`started`, uncordoned, `host_status=ok`) | Requires Fly `[mounts]` for `app`, provisioned `created` Fly volume matching `source` in `primary_region` (`flyctl volumes list --json`), attached volume on live machine, and SQLite DB path strictly inside the mount |
 | `redis` | Must be `false` / unset | 1 or more (all `started`, uncordoned, `host_status=ok`) | Blocks mixed backends and `FORCE_MEMORY=true` |
 
 If `fly.toml` declares a different backend than the currently running `app`
@@ -160,13 +160,21 @@ Execute in strict order: **Guard -> Backend Cutover -> Frontend**.
 Because the currently live Fly `app` machine holds active links in RAM only, a
 cutover restart will clear that RAM:
 
-1. Inspect live inventory in an authorized operator session (never print raw
-   machine JSON to public logs):
+1. Inspect live inventory and secret names in an authorized operator session
+   (never print raw machine JSON or secret values to public logs):
    ```bash
    flyctl machine list
+   flyctl secrets list
    ```
-   Confirm exactly **1** `started`, uncordoned `app` machine in `iad` and the
-   separate `crypto-verifier` machine(s).
+   - Confirm whether any extra/cordoned `app` machine exists alongside the active
+     `app` machine in `iad` (leaving the separate `crypto-verifier` group
+     intact). If a cordoned spare `app` machine exists, retire it by ID during
+     the approved maintenance window before switching to single-machine SQLite.
+   - Check `flyctl secrets list` for a leftover `COPYPASTE_PERSISTENCE_BACKEND`
+     Fly secret. **Fly secrets override `fly.toml` `[env]`**, so any leftover
+     `COPYPASTE_PERSISTENCE_BACKEND` secret (for example `redis`) must be unset
+     (`flyctl secrets unset COPYPASTE_PERSISTENCE_BACKEND --stage`) before
+     setting `COPYPASTE_FORCE_MEMORY = 'false'`.
 2. Schedule a brief cutover window (or allow active ephemeral links to expire
    naturally; default retention is 24h) and obtain operator sign-off before
    replacing the memory machine.

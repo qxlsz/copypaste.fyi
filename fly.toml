@@ -29,15 +29,23 @@ primary_region = 'iad'
   COPYPASTE_ALLOW_ATTESTATIONS = 'false'
   COPYPASTE_ALLOW_UPLOADED_STEGO = 'false'
   COPYPASTE_ALLOW_STEGO = 'false'
-  # Upstash GET/SET currently 503s ("Paste storage is temporarily unavailable").
-  # Use process memory until Redis is healthy; keep one machine running so
-  # share links survive idle. FORCE_MEMORY beats a leftover redis Fly secret.
-  COPYPASTE_PERSISTENCE_BACKEND = 'memory'
-  COPYPASTE_FORCE_MEMORY = 'true'
+  # Durable single-region SQLite on Fly Volume (see docs/durable-rollout.md).
+  # Before cutover, unset any leftover COPYPASTE_PERSISTENCE_BACKEND Fly secret
+  # so [env] takes effect cleanly, and provision the copypaste_data volume in iad.
+  COPYPASTE_PERSISTENCE_BACKEND = 'sqlite'
+  COPYPASTE_FORCE_MEMORY = 'false'
+  COPYPASTE_PASTE_SQLITE_PATH = '/data/db/copypaste-pastes.db'
+  COPYPASTE_SQLITE_SYNCHRONOUS = 'NORMAL'
+  COPYPASTE_SWEEP_INTERVAL_SECS = '60'
   COPYPASTE_REQUIRE_CRYPTO_VERIFICATION = 'true'
   # crypto-verifier runs in its own process group (separate VM) — reach it via
   # Fly's per-process-group private DNS, not localhost.
   CRYPTO_VERIFIER_URL = 'http://crypto-verifier.process.copypaste-fyi-withered-darkness-575.internal:8001'
+
+[mounts]
+  source = 'copypaste_data'
+  destination = '/data'
+  processes = ['app']
 
 [[services]]
   internal_port = 8000

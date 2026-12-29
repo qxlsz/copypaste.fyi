@@ -92,7 +92,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 scripts/check-fly-machines.py pre
-          flyctl deploy --ha=false --remote-only --strategy rolling --auto-confirm --dockerfile Dockerfile.backend \
+          flyctl deploy --ha=false --remote-only --strategy immediate --auto-confirm --dockerfile Dockerfile.backend \
             --build-arg GIT_COMMIT="$(git rev-parse --short HEAD)"
 
       - name: Check Fly machines after deploy
