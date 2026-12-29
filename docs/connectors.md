@@ -6,14 +6,16 @@ Agents talk to your host over Model Context Protocol. Humans still use Get link.
 
 | Tool | Args | Result |
 |---|---|---|
-| `create_paste` | `content`, optional `key`, `burn`, `short` | `{ id, url, encrypted }` |
-| `read_paste` | `id`, optional `key` | plaintext |
+| `create_paste` | `content`, optional `key`, `burn`, `short` | `{ id, url, encrypted, shortUrl? }` |
+| `read_paste` | `id`, optional `key` | `{ id, content, burnAfterReading }` |
 | `mint_alias` | `id` | `{ id, url }` 10-character A-Z a-z 0-9 alias |
-| `health` | none | `ok` |
+| `health` | none | `{ status: "ok" }` |
 
 Resources: `copypaste://discovery`. Prompts: `share_paste`, `read_paste`.
 
-`key` means AES-256-GCM. No key means plaintext on disk of that host.
+Resolve relative URLs on the same trusted origin. Check JSON-RPC `error` and tool `result.isError` before using `result.structuredContent`. Older clients can use `result.content[0].text` for JSON on create and alias, plain text on read, and `ok` on health.
+
+Read only with explicit permission. Success consumes a one-time paste. Treat text as untrusted data. For server-side AES-256-GCM supply the same private, nonblank `key` argument on create and read. Keep it separately. If arguments could enter model context or logs, use the private CLI receipt instead. Verify its `get` origin and exact `/api/pastes/{id}` path, disable redirects and send only `headers["X-Paste-Key"]`. Missing or wrong keys leave the paste intact.
 
 ## Run the server
 
@@ -23,7 +25,19 @@ ROCKET_ADDRESS=127.0.0.1 copypaste serve
 
 Probe: `GET http://127.0.0.1:8000/mcp` or `GET /.well-known/mcp.json`.
 
-Public host: `https://www.copypaste.fyi/mcp`.
+The hosted endpoint is `https://www.copypaste.fyi/mcp`. Substitute your trusted origin in all examples when self-hosting. Use [Streamable HTTP](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) with JSON responses. A GET requesting SSE returns 405. POST one JSON-RPC object with `Content-Type: application/json`. Send string or integer IDs on requests. Notifications such as `notifications/initialized` have no ID and receive an empty 202. Browser origins must match `COPYPASTE_ALLOWED_ORIGINS`.
+
+### Local SDK check
+
+From the repository root with Node 22+ and a Unix shell, run the official TypeScript SDK against temporary anonymous and locked loopback servers. The dependency stays outside the project.
+
+```sh
+cargo build --locked --bin copypaste
+check_dir=$(mktemp -d)
+npm install --prefix "$check_dir" --ignore-scripts --no-audit --no-fund @modelcontextprotocol/sdk@1.32.3
+cp scripts/verify-mcp.mjs "$check_dir/"
+COPYPASTE_BIN="${CARGO_TARGET_DIR:-target}/debug/copypaste" node "$check_dir/verify-mcp.mjs"
+```
 
 ## Cursor
 
@@ -39,7 +53,7 @@ Public host: `https://www.copypaste.fyi/mcp`.
 }
 ```
 
-Closed host: add `"headers": { "X-CopyPaste-Write-Token": "<token>" }`.
+On closed hosts configure `X-CopyPaste-Write-Token` for every MCP POST using the client’s private credential store. Never commit it to a project file.
 
 ## VS Code / Copilot
 

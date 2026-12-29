@@ -21,7 +21,7 @@
     "copilot": "https://copilot.microsoft.com/?q=",
     "perplexity": "https://www.perplexity.ai/search?q="
   },
-  "note": "POST JSON to create. GET read with X-Paste-Key for encrypted pastes (401 missing, 403 wrong). Missing, burned or expired: 404. Keep keys out of URLs.",
+  "note": "Resolve paths on the trusted origin. Read only on explicit request. Success consumes a one-time paste. Use X-Paste-Key for encrypted HTTP reads (401 missing, 403 wrong). Missing, burned or expired returns 404. Disable redirects and keep keys out of URLs.",
   "formats": [
     "plain_text",
     "markdown",

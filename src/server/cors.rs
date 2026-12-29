@@ -8,7 +8,7 @@ use url::Url;
 const DEFAULT_ALLOWED_ORIGINS: &str = "https://copypaste.fyi,https://www.copypaste.fyi";
 const ALLOWED_METHODS: &str = "GET,POST,PUT,PATCH,DELETE,OPTIONS";
 const ALLOWED_HEADERS: &str =
-    "Content-Type,Authorization,X-Requested-With,X-Paste-Key,X-CopyPaste-Write-Token,X-CopyPaste-Challenge";
+    "Content-Type,Authorization,X-Requested-With,X-Paste-Key,X-CopyPaste-Write-Token,X-CopyPaste-Challenge,MCP-Protocol-Version";
 const EXPOSED_HEADERS: &str = "Content-Type,Retry-After";
 const MAX_AGE_SECONDS: &str = "86400";
 
@@ -66,7 +66,7 @@ fn allowed_origins() -> Vec<String> {
     source.split(',').filter_map(normalize_origin).collect()
 }
 
-fn allowed_request_origin(request: &Request<'_>) -> Option<String> {
+pub(super) fn allowed_request_origin(request: &Request<'_>) -> Option<String> {
     let request_origin = request.headers().get_one("Origin")?;
     let normalized = normalize_origin(request_origin)?;
     allowed_origins()
