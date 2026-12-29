@@ -8,7 +8,7 @@ use url::Url;
 const DEFAULT_ALLOWED_ORIGINS: &str = "https://copypaste.fyi,https://www.copypaste.fyi";
 const ALLOWED_METHODS: &str = "GET,POST,PUT,PATCH,DELETE,OPTIONS";
 const ALLOWED_HEADERS: &str =
-    "Content-Type,Authorization,X-Requested-With,X-Paste-Key,X-Revoke-Token,X-CopyPaste-Write-Token,X-CopyPaste-Challenge,MCP-Protocol-Version,X-Channel-Token,Last-Event-ID";
+    "Content-Type,Authorization,X-Requested-With,X-Paste-Key,X-Revoke-Token,X-CopyPaste-Write-Token,X-CopyPaste-Challenge,X-Stream-Token,X-Channel-Token,Last-Event-ID,MCP-Protocol-Version";
 const EXPOSED_HEADERS: &str = "Content-Type,Retry-After";
 const MAX_AGE_SECONDS: &str = "86400";
 
@@ -96,7 +96,10 @@ pub(super) fn is_generated_paste_id(segment: &str) -> bool {
 fn is_paste_route(path: &str) -> bool {
     path == "/api/pastes"
         || path.starts_with("/api/pastes/")
+        || path == "/api/streams"
+        || path.starts_with("/api/streams/")
         || path.starts_with("/p/")
+        || path.starts_with("/s/")
         || path.starts_with("/raw/")
         || path
             .strip_prefix('/')

@@ -17,6 +17,7 @@ pub mod redis;
 pub mod render;
 pub mod sessions;
 pub mod stego;
+pub mod streams;
 pub mod telemetry;
 pub mod time;
 pub mod tokens;

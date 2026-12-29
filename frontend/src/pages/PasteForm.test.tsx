@@ -120,3 +120,27 @@ it("respects share dismissal, falls back on denial and selects the link if copyi
   expect(screen.getByLabelText("Share link", { selector: "input" })).toHaveFocus();
   expect(screen.queryByText("Link copied")).toBeNull();
 });
+
+it("stages multiple dropped text files into a multi-file bundle and submits valid bundle JSON", async () => {
+  const { posts } = compose();
+  const dropZone = document.querySelector(".editor-area")!;
+  const fileA = new File(["fn main() {}\n"], "main.rs", { type: "text/plain" });
+  const fileB = new File(["# Notes\n"], "README.md", { type: "text/markdown" });
+
+  fireEvent.drop(dropZone, {
+    dataTransfer: { files: [fileA, fileB] },
+  });
+
+  await screen.findByRole("tab", { name: "main.rs" });
+  expect(screen.getByRole("tab", { name: "README.md" })).toBeInTheDocument();
+
+  fireEvent.click(button("Get link"));
+  await screen.findByText("Your link is ready");
+  expect(posts).toHaveLength(1);
+  const parsed = JSON.parse(posts[0]) as {
+    mediaType: string;
+    files: Array<{ name: string; content: string }>;
+  };
+  expect(parsed.mediaType).toBe("application/vnd.copypaste.bundle+json");
+  expect(parsed.files.map((f) => f.name)).toEqual(["main.rs", "README.md"]);
+});

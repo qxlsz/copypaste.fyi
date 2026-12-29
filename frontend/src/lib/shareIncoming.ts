@@ -15,7 +15,7 @@ export const incomingShareText = (search: string): string => {
 
 export const withoutShareFields = (search: string) => {
   const query = new URLSearchParams(search);
-  const fields = ["title", "text", "url"];
+  const fields = ["title", "text", "url", "shared"];
   if (!fields.some((field) => query.has(field))) return search;
   for (const field of fields) query.delete(field);
   return query.toString();

@@ -14,6 +14,7 @@ import {
   ChevronDown,
   Copy,
   Flame,
+  Image as ImageIcon,
   ImageDown,
   Link2,
   Lock,
@@ -24,6 +25,7 @@ import {
   ShieldCheck,
   ShieldOff,
   Trash2,
+  X,
 } from "lucide-react";
 
 import { ApiError, createPaste, createPasteAlias, mintClaimCode, revokePaste } from "../api/client";
@@ -49,6 +51,18 @@ import { whisperNote, sharePayload, tryShare } from "../lib/whisper";
 
 import { sniffFormatFromText } from "../lib/sniffFormat";
 import { incomingShareText, withoutShareFields } from "../lib/shareIncoming";
+import { isSupportedImageFile, scrubImageFile } from "../lib/exifScrub";
+import {
+  isSafeImageEntry,
+  MAX_BUNDLE_FILES,
+  serializeMultiFileBundle,
+  type BundleFileEntry,
+} from "../lib/multiFile";
+import {
+  composeSharedText,
+  consumeShareHandoff,
+  decodeShareFile,
+} from "../lib/shareTargetSw";
 import {
   MAX_PASTE_BYTES,
   composerStats,
@@ -217,6 +231,9 @@ export const PasteFormPage = () => {
   const [reading, setReading] = useState(false);
   const resultHeading = useRef<HTMLHeadingElement>(null);
   const [isDragging, setIsDragging] = useState(false);
+  const [stagedFiles, setStagedFiles] = useState<BundleFileEntry[]>([]);
+  const [activeFileIndex, setActiveFileIndex] = useState(0);
+  const stagedFilesRef = useRef<BundleFileEntry[]>([]);
 
   useEffect(() => () => window.clearTimeout(idleRef.current), []);
 
@@ -233,6 +250,25 @@ export const PasteFormPage = () => {
     };
   }, []);
 
+  const syncStagedBundle = (files: BundleFileEntry[], nextIndex = 0) => {
+    stagedFilesRef.current = files;
+    setStagedFiles(files);
+    if (files.length === 0) {
+      setActiveFileIndex(0);
+      return;
+    }
+    const clamped = Math.max(0, Math.min(nextIndex, files.length - 1));
+    setActiveFileIndex(clamped);
+    const serialized = serializeMultiFileBundle(files);
+    window.clearTimeout(idleRef.current);
+    setIssue("");
+    setReview(null);
+    contentRef.current = serialized;
+    setContent(serialized);
+    setAutoFormat(false);
+    setFormat("json");
+  };
+
   // Only typing may defer rendering. Replacements must cancel any earlier edit.
   const updateContent = (next: string, defer = false, preserveUndo = false) => {
     window.clearTimeout(idleRef.current);
@@ -242,6 +278,25 @@ export const PasteFormPage = () => {
     if (!preserveUndo) {
       setPreRedactionDraft(null);
       setLastRedactedCount(0);
+    }
+    if (stagedFilesRef.current.length > 0) {
+      const idx = Math.min(activeFileIndex, stagedFilesRef.current.length - 1);
+      const current = stagedFilesRef.current[idx];
+      if (current && !isSafeImageEntry(current)) {
+        const updated = stagedFilesRef.current.map((entry, i) =>
+          i === idx ? { ...entry, content: next } : entry,
+        );
+        stagedFilesRef.current = updated;
+        setStagedFiles(updated);
+        const serialized = serializeMultiFileBundle(updated);
+        contentRef.current = serialized;
+        if (defer) {
+          idleRef.current = window.setTimeout(() => setContent(serialized), 200);
+        } else {
+          setContent(serialized);
+        }
+        return;
+      }
     }
     contentRef.current = next;
     if (defer) {
@@ -267,8 +322,11 @@ export const PasteFormPage = () => {
     [reviewSecrets],
   );
   const sniffedFormat = useMemo(
-    () => (autoFormat && stats.bytes <= MAX_PASTE_BYTES ? sniffFormatFromText(content) : null),
-    [autoFormat, content, stats.bytes],
+    () =>
+      autoFormat && stagedFiles.length === 0 && stats.bytes <= MAX_PASTE_BYTES
+        ? sniffFormatFromText(content)
+        : null,
+    [autoFormat, content, stagedFiles.length, stats.bytes],
   );
   if (sniffedFormat && sniffedFormat !== format) setFormat(sniffedFormat);
 
@@ -293,38 +351,169 @@ export const PasteFormPage = () => {
     focusEditor();
   };
 
-  const importText = async (file?: File) => {
+  const importFiles = async (fileList: File[]) => {
+    if (fileList.length === 0) return;
     const previous = contentRef.current;
     setIssue("");
     setNotice("");
     setReading(true);
     try {
-      if (file && !isTextFile(file)) return setIssue("Choose a text or code file.");
-      if (file && file.size > MAX_PASTE_BYTES) return setIssue("That file exceeds 1 MiB.");
-      const next = file
-        ? new TextDecoder("utf-8", { fatal: true }).decode(await file.arrayBuffer())
-        : await navigator.clipboard.readText();
+      const incoming = fileList.slice(0, MAX_BUNDLE_FILES);
+      const hasImage = incoming.some((f) => isSupportedImageFile(f));
+
+      // Single text/code file with no existing staged bundle preserves the exact direct flow.
+      if (incoming.length === 1 && !hasImage && stagedFilesRef.current.length === 0) {
+        const file = incoming[0];
+        if (!isTextFile(file)) return setIssue("Choose a text, code, or image file.");
+        if (file.size > MAX_PASTE_BYTES) return setIssue("That file exceeds 1 MiB.");
+        const next = new TextDecoder("utf-8", { fatal: true }).decode(await file.arrayBuffer());
+        if (contentRef.current !== previous) return;
+        if (utf8Bytes(next) > MAX_PASTE_BYTES) return setIssue("That file exceeds 1 MiB.");
+        if (next.includes("\0")) return setIssue("Choose plain text or code without binary data.");
+        if (!next.trim()) return setIssue("That file is empty.");
+        updateContent(next);
+        const detected = sniffFormat(file.name);
+        if (detected) {
+          setAutoFormat(false);
+          setFormat(detected);
+        }
+        setNotice("File opened");
+        return;
+      }
+
+      const nextEntries: BundleFileEntry[] = [...stagedFilesRef.current];
+      let scrubbedCount = 0;
+
+      for (const file of incoming) {
+        if (nextEntries.length >= MAX_BUNDLE_FILES) break;
+        if (isSupportedImageFile(file)) {
+          const scrubbed = await scrubImageFile(file);
+          scrubbedCount += 1;
+          nextEntries.push({
+            name: scrubbed.name,
+            mimeType: scrubbed.mimeType,
+            encoding: "base64",
+            exifScrubbed: true,
+            width: scrubbed.width || undefined,
+            height: scrubbed.height || undefined,
+            content: scrubbed.base64,
+          });
+        } else if (isTextFile(file)) {
+          if (file.size > MAX_PASTE_BYTES) {
+            return setIssue(`${file.name} exceeds 1 MiB.`);
+          }
+          const text = new TextDecoder("utf-8", { fatal: true }).decode(await file.arrayBuffer());
+          if (text.includes("\0")) {
+            return setIssue(`${file.name} contains binary data.`);
+          }
+          nextEntries.push({
+            name: file.name || `file-${nextEntries.length + 1}.txt`,
+            format: sniffFormat(file.name) ?? "plain_text",
+            content: text,
+            encoding: "utf-8",
+          });
+        } else {
+          return setIssue("Unsupported file type. Drop text, code, PNG, JPEG, or WebP files.");
+        }
+      }
+
+      if (nextEntries.length === 0) return;
+      const serialized = serializeMultiFileBundle(nextEntries);
+      if (utf8Bytes(serialized) > MAX_PASTE_BYTES) {
+        return setIssue("Combined files exceed the 1 MiB paste limit.");
+      }
+
+      syncStagedBundle(nextEntries, nextEntries.length - 1);
+      setNotice(
+        scrubbedCount > 0
+          ? `${nextEntries.length} file${nextEntries.length === 1 ? "" : "s"} ready · EXIF stripped`
+          : `${nextEntries.length} files staged`,
+      );
+    } catch (err) {
+      if (contentRef.current !== previous) return;
+      setIssue(
+        err instanceof Error && err.message
+          ? err.message
+          : "Could not read these files. Choose UTF-8 text or PNG/JPEG/WebP images.",
+      );
+    } finally {
+      setReading(false);
+    }
+  };
+
+  // Consume zero-leak POST share-target handoff from private Cache API once.
+  useEffect(() => {
+    const query = new URLSearchParams(location.search);
+    if (query.get("shared") !== "1") return;
+    let cancelled = false;
+    void consumeShareHandoff().then(async (payload) => {
+      if (cancelled || !payload) return;
+      if (payload.files && payload.files.length > 0) {
+        const files = payload.files.map(decodeShareFile);
+        await importFiles(files);
+        return;
+      }
+      const text = composeSharedText(payload);
+      if (text && !contentRef.current) {
+        updateContent(text);
+        setNotice("Shared via zero-leak handoff");
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [location.search]);
+
+  const removeStagedFile = (index: number) => {
+    const remaining = stagedFilesRef.current.filter((_, i) => i !== index);
+    if (remaining.length === 0) {
+      stagedFilesRef.current = [];
+      setStagedFiles([]);
+      setActiveFileIndex(0);
+      contentRef.current = "";
+      setContent("");
+      setAutoFormat(true);
+      setFormat("plain_text");
+      return;
+    }
+    if (remaining.length === 1 && !isSafeImageEntry(remaining[0])) {
+      const only = remaining[0];
+      stagedFilesRef.current = [];
+      setStagedFiles([]);
+      setActiveFileIndex(0);
+      contentRef.current = only.content;
+      setContent(only.content);
+      setFormat(only.format ?? "plain_text");
+      setAutoFormat(false);
+      return;
+    }
+    syncStagedBundle(remaining, Math.min(index, remaining.length - 1));
+  };
+
+  const importText = async (file?: File) => {
+    if (file) {
+      await importFiles([file]);
+      return;
+    }
+    const previous = contentRef.current;
+    setIssue("");
+    setNotice("");
+    setReading(true);
+    try {
+      const next = await navigator.clipboard.readText();
       if (contentRef.current !== previous) return;
       if (utf8Bytes(next) > MAX_PASTE_BYTES) {
         return setIssue("Clipboard text exceeds 1 MiB. Paste directly in the editor to shorten it.");
       }
       if (next.includes("\0")) return setIssue("Choose plain text or code without binary data.");
-      if (!next.trim()) return setIssue(file ? "That file is empty." : "Clipboard is empty.");
+      if (!next.trim()) return setIssue("Clipboard is empty.");
       updateContent(next);
-      const detected = file && sniffFormat(file.name);
-      if (detected) {
-        setAutoFormat(false);
-        setFormat(detected);
-      }
-      setNotice(file ? "File opened" : "Pasted");
+      setNotice("Pasted");
     } catch {
       if (contentRef.current !== previous) return;
-      if (!file) focusEditor();
-      setIssue(
-        file
-          ? "Could not read this file. Choose a UTF-8 text file."
-          : "Clipboard unavailable. Paste directly in the editor.",
-      );
+      focusEditor();
+      setIssue("Clipboard unavailable. Paste directly in the editor.");
     } finally {
       setReading(false);
     }
@@ -411,6 +600,9 @@ export const PasteFormPage = () => {
       );
       setConfirmingRevoke(false);
       setRevoked(false);
+      stagedFilesRef.current = [];
+      setStagedFiles([]);
+      setActiveFileIndex(0);
       updateContent("");
       setShareLink(result.shareableUrl);
       setCreatedPasteId(result.id);
@@ -1161,6 +1353,18 @@ export const PasteFormPage = () => {
                 window.clearTimeout(idleRef.current);
                 setContent(contentRef.current);
               }}
+              onPaste={(event) => {
+                if (reading || mutation.isPending) return;
+                const items = Array.from(event.clipboardData?.items ?? []);
+                const images = items
+                  .filter((item) => item.kind === "file" && item.type.startsWith("image/"))
+                  .map((item) => item.getAsFile())
+                  .filter((file): file is File => Boolean(file));
+                if (images.length > 0) {
+                  event.preventDefault();
+                  void importFiles(images);
+                }
+              }}
               onKeyDownCapture={(event) => {
                 if (
                   event.key === "Enter" &&
@@ -1173,7 +1377,7 @@ export const PasteFormPage = () => {
                   submitForm(event.nativeEvent);
                 }
               }}
-              className={`editor-area relative min-h-0 flex-1 overflow-hidden ${isDragging ? "bg-muted/40" : ""}`}
+              className={`editor-area relative flex min-h-0 flex-1 flex-col overflow-hidden ${isDragging ? "bg-muted/40" : ""}`}
               onDragEnter={(event) => {
                 event.preventDefault();
                 setIsDragging(true);
@@ -1186,21 +1390,99 @@ export const PasteFormPage = () => {
               onDrop={(event) => {
                 event.preventDefault();
                 setIsDragging(false);
-                const file = event.dataTransfer.files[0];
-                if (file && !reading && !mutation.isPending) void importText(file);
+                const files = Array.from(event.dataTransfer.files ?? []);
+                if (files.length > 0 && !reading && !mutation.isPending) {
+                  void importFiles(files);
+                }
               }}
             >
-              <MonacoEditor
-                value={content}
-                onChange={setLiveContent}
-                format={format}
-                height="100%"
-                className="absolute inset-0 h-full min-h-0 w-full"
-              />
+              {stagedFiles.length > 0 && (
+                <div
+                  role="tablist"
+                  aria-label="Staged files"
+                  className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-border pb-1"
+                >
+                  {stagedFiles.map((entry, idx) => {
+                    const active = idx === activeFileIndex;
+                    const isImg = isSafeImageEntry(entry);
+                    return (
+                      <div
+                        key={`${entry.name}-${idx}`}
+                        className={
+                          active
+                            ? "inline-flex h-8 shrink-0 items-center gap-1.5 border-b-2 border-accent px-2.5 font-mono text-xs text-text"
+                            : "inline-flex h-8 shrink-0 items-center gap-1.5 border-b-2 border-transparent px-2.5 font-mono text-xs text-muted-foreground hover:text-text"
+                        }
+                      >
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={active}
+                          onClick={() => setActiveFileIndex(idx)}
+                          className="inline-flex items-center gap-1.5"
+                        >
+                          {isImg && <ImageIcon className="h-3.5 w-3.5 text-accent" aria-hidden="true" />}
+                          <span>{entry.name}</span>
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={`Remove ${entry.name}`}
+                          onClick={() => removeStagedFile(idx)}
+                          className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-text"
+                        >
+                          <X className="h-3 w-3" aria-hidden="true" />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {stagedFiles.length > 0 &&
+              stagedFiles[activeFileIndex] &&
+              isSafeImageEntry(stagedFiles[activeFileIndex]) ? (
+                <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 overflow-auto p-4">
+                  <div className="flex flex-wrap items-center gap-2 font-mono text-xs text-muted-foreground">
+                    <span className="text-text">{stagedFiles[activeFileIndex].name}</span>
+                    {stagedFiles[activeFileIndex].width && stagedFiles[activeFileIndex].height && (
+                      <span>
+                        {stagedFiles[activeFileIndex].width}×{stagedFiles[activeFileIndex].height}
+                      </span>
+                    )}
+                    <span className="inline-flex items-center gap-1 rounded bg-accent/10 px-2 py-0.5 text-accent">
+                      <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
+                      EXIF stripped
+                    </span>
+                  </div>
+                  <img
+                    src={`data:${stagedFiles[activeFileIndex].mimeType};base64,${stagedFiles[activeFileIndex].content}`}
+                    alt={stagedFiles[activeFileIndex].name}
+                    className="max-h-[42vh] max-w-full rounded-md border border-border bg-surface object-contain"
+                  />
+                </div>
+              ) : (
+                <div className="relative min-h-0 flex-1">
+                  <MonacoEditor
+                    value={
+                      stagedFiles.length > 0 && stagedFiles[activeFileIndex]
+                        ? stagedFiles[activeFileIndex].content
+                        : content
+                    }
+                    onChange={setLiveContent}
+                    format={
+                      stagedFiles.length > 0 && stagedFiles[activeFileIndex]?.format
+                        ? stagedFiles[activeFileIndex].format!
+                        : format
+                    }
+                    height="100%"
+                    className="absolute inset-0 h-full min-h-0 w-full"
+                  />
+                </div>
+              )}
 
               {isDragging ? (
-                <p className="pointer-events-none absolute inset-0 flex items-center justify-center text-sm text-muted-foreground">
-                  Drop a text file to replace this paste
+                <p className="pointer-events-none absolute inset-0 flex items-center justify-center bg-background/80 text-sm text-muted-foreground">
+                  Drop text, code, or image files (EXIF stripped locally)
                 </p>
               ) : null}
             </div>
@@ -1211,7 +1493,7 @@ export const PasteFormPage = () => {
               <span>
                 {stats.chars
                   ? `${stats.chars} chars · ${stats.lines} line${stats.lines === 1 ? "" : "s"}`
-                  : "Drop a text file · 1 MiB max"}
+                  : "Drop files or images · 1 MiB max"}
               </span>
               {stats.bytes > MAX_PASTE_BYTES * 0.9 && (
                 <span className="text-danger">{Math.ceil(stats.bytes / 1024)} / 1024 KiB</span>
@@ -1461,13 +1743,14 @@ export const PasteFormPage = () => {
                 <input
                   ref={fileInputRef}
                   type="file"
-                  accept={textFileAccept}
+                  multiple
+                  accept={`${textFileAccept},image/png,image/jpeg,image/webp`}
                   className="hidden"
-                  aria-label="Choose text file"
+                  aria-label="Choose files"
                   onChange={(event) => {
-                    const file = event.target.files?.[0];
+                    const files = Array.from(event.target.files ?? []);
                     event.target.value = "";
-                    if (file) void importText(file);
+                    if (files.length > 0) void importFiles(files);
                   }}
                 />
                 <button

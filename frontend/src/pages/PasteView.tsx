@@ -1,12 +1,24 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Braces, Copy, Download, ExternalLink, GitFork, Share2, ShieldCheck } from "lucide-react";
+import {
+  Braces,
+  Code2,
+  Copy,
+  Download,
+  ExternalLink,
+  FileCode2,
+  GitFork,
+  Share2,
+  ShieldCheck,
+} from "lucide-react";
 import { toast } from "sonner";
 
 import { ApiError, fetchPaste, rawPasteUrl, readOnce } from "../api/client";
 import type { PasteViewResponse } from "../server/types";
-import { MonacoEditor } from "../components/editor/MonacoEditor";
+import { CodeLinesView } from "../components/CodeLinesView";
+import { DiffViewer } from "../components/DiffViewer";
+import { MultiFileViewer } from "../components/MultiFileViewer";
 import { LostPaste } from "../components/LostPaste";
 import { AgentHandoff } from "../components/AgentHandoff";
 import {
@@ -19,6 +31,14 @@ import {
   type ZkDecryptResult,
 } from "../crypto/zk";
 import { formatCountdown } from "../lib/countdown";
+import { isUnifiedDiff } from "../lib/diff";
+import {
+  buildLineAnchorHash,
+  formatLineRange,
+  parseLineRangeFromHash,
+  type LineRange,
+} from "../lib/lineAnchors";
+import { parseMultiFileBundle } from "../lib/multiFile";
 import { parseOpenAgentId, publicPasteUrl } from "../lib/openAgents";
 import { sharePayload } from "../lib/whisper";
 
@@ -211,6 +231,44 @@ function Reader() {
   const key = attempt.key;
   const openAgent = parseOpenAgentId(searchParams.get("open"));
   const [showAgent, setShowAgent] = useState(Boolean(openAgent));
+  const [showRawView, setShowRawView] = useState(false);
+
+  const selectedRange = useMemo(
+    () => parseLineRangeFromHash(location.hash),
+    [location.hash],
+  );
+
+  const handleSelectRange = (nextRange: LineRange | null) => {
+    const nextHash = buildLineAnchorHash(location.hash, nextRange);
+    navigate(
+      {
+        pathname: location.pathname,
+        search: location.search,
+        hash: nextHash,
+      },
+      { replace: true },
+    );
+  };
+
+  const handleCopyLineLink = async (range: LineRange) => {
+    if (!id) return;
+    const base = publicPasteUrl(`${window.location.origin}/p/${id}`);
+    const nextHash = buildLineAnchorHash(location.hash, range);
+    // Strip any legacy `key=` param if still present in hash.
+    const cleanHash = nextHash.replace(/(?:^#|&)key=[^&]*/gu, "");
+    const safeHash = cleanHash
+      ? cleanHash.startsWith("#")
+        ? cleanHash
+        : `#${cleanHash.replace(/^&/u, "")}`
+      : `#${formatLineRange(range)}`;
+    const url = `${base}${safeHash}`;
+    try {
+      await navigator.clipboard.writeText(url);
+      toast.success(`Link copied for ${formatLineRange(range)}`);
+    } catch {
+      toast.error("Unable to copy line link");
+    }
+  };
 
   // Immediately scrub `#zk=`, `#k=`, `#key=`, and `?key=` from the URL bar
   // before any network fetch so secrets never remain in history or referrers.
@@ -369,6 +427,16 @@ function Reader() {
   };
 
   const clientExpired = useHasExpired(data?.expiresAt);
+  const displayContent = isZeroKnowledge ? (zkDecrypted?.text ?? "") : (data?.content ?? "");
+  const displayFormat = isZeroKnowledge ? (zkDecrypted?.format ?? "plain_text") : (data?.format ?? "plain_text");
+  const detectedBundle = useMemo(
+    () => (displayContent ? parseMultiFileBundle(displayContent) : null),
+    [displayContent],
+  );
+  const detectedDiff = useMemo(
+    () => (!detectedBundle && displayContent ? isUnifiedDiff(displayContent) : false),
+    [detectedBundle, displayContent],
+  );
 
   useEffect(() => {
     const clearCache = () => {
@@ -394,9 +462,6 @@ function Reader() {
       clearCache();
     };
   }, [queryClient, sensitiveQueryPrefix]);
-
-  const displayContent = isZeroKnowledge ? (zkDecrypted?.text ?? "") : (data?.content ?? "");
-  const displayFormat = isZeroKnowledge ? (zkDecrypted?.format ?? "plain_text") : (data?.format ?? "plain_text");
 
   const handleCopyContent = async () => {
     if (!displayContent) return;
@@ -707,7 +772,13 @@ function Reader() {
     <article className="workspace">
       <div className="workspace-heading gap-3">
         <div className="flex min-w-0 flex-col items-start gap-1.5 sm:flex-row sm:items-center sm:gap-2.5">
-          <h1>Shared paste</h1>
+          <h1>
+            {detectedBundle
+              ? `${detectedBundle.files.length} file${detectedBundle.files.length === 1 ? "" : "s"}`
+              : detectedDiff
+                ? "Unified diff"
+                : "Shared paste"}
+          </h1>
           {isZeroKnowledge && (
             <span className="zk-pill">
               <ShieldCheck className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
@@ -716,25 +787,62 @@ function Reader() {
             </span>
           )}
         </div>
-        <button
-          className="primary"
-          type="button"
-          aria-label="Copy content"
-          onClick={handleCopyContent}
-        >
-          <Copy />
-          Copy
-        </button>
+        <div className="flex shrink-0 items-center gap-2">
+          {(detectedBundle || detectedDiff) && (
+            <button
+              type="button"
+              className="tool"
+              aria-pressed={showRawView}
+              onClick={() => setShowRawView((prev) => !prev)}
+            >
+              {showRawView ? (
+                <>
+                  <FileCode2 className="h-4 w-4" aria-hidden="true" />
+                  {detectedBundle ? "Files" : "Diff"}
+                </>
+              ) : (
+                <>
+                  <Code2 className="h-4 w-4" aria-hidden="true" />
+                  Raw
+                </>
+              )}
+            </button>
+          )}
+          <button
+            className="primary"
+            type="button"
+            aria-label="Copy content"
+            onClick={handleCopyContent}
+          >
+            <Copy />
+            Copy
+          </button>
+        </div>
       </div>
       <div className="sheet">
-        <div className="editor-area min-h-0 flex-1">
-          <MonacoEditor
-            value={displayContent}
-            format={displayFormat}
-            readOnly
-            height="100%"
-            className="min-h-0 h-full w-full"
-          />
+        <div className="editor-area flex min-h-0 flex-1 flex-col overflow-hidden">
+          {detectedBundle && !showRawView ? (
+            <MultiFileViewer
+              bundle={detectedBundle}
+              selectedRange={selectedRange}
+              onSelectRange={handleSelectRange}
+              onCopyLineLink={handleCopyLineLink}
+            />
+          ) : detectedDiff && !showRawView ? (
+            <DiffViewer
+              content={displayContent}
+              selectedRange={selectedRange}
+              onSelectRange={handleSelectRange}
+              onCopyLineLink={handleCopyLineLink}
+            />
+          ) : (
+            <CodeLinesView
+              content={displayContent}
+              selectedRange={selectedRange}
+              onSelectRange={handleSelectRange}
+              onCopyLineLink={handleCopyLineLink}
+            />
+          )}
         </div>
 
         <footer className="reader-tools">

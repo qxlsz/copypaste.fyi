@@ -65,6 +65,7 @@ use super::models::{
     WorkspacePasteListResponse,
 };
 use super::rate_limit::{CreateRateLimit, PasteRateLimiter, ReadRateLimit};
+use super::streams::{self, SharedStreamStore, StreamStore};
 use super::telemetry::{
     DurableWindowTotals, SharedTelemetry, TelemetryFairing, TelemetrySnapshot, TelemetryStore,
 };
@@ -218,7 +219,7 @@ pub fn build_rocket_with_burst(
 ) -> Rocket<Build> {
     let api_key_store = api_key_store_from_env()
         .unwrap_or_else(|error| panic!("failed to initialise configured API key store: {error}"));
-    build_rocket_with_components_and_burst(
+    build_rocket_with_components_full(
         store,
         api_key_store,
         PasteRateLimiter::from_env(),
@@ -229,6 +230,26 @@ pub fn build_rocket_with_burst(
             .ok()
             .filter(|header| !header.is_empty()),
         burst_defense,
+        std::sync::Arc::new(StreamStore::new()),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn build_rocket_with_stream_store(
+    store: SharedPasteStore,
+    stream_store: SharedStreamStore,
+) -> Rocket<Build> {
+    let api_key_store = std::sync::Arc::new(SqliteApiKeyStore::disabled());
+    build_rocket_with_components_full(
+        store,
+        api_key_store,
+        PasteRateLimiter::new(None, None),
+        StaticAuthTokens::default(),
+        FeaturePolicy::default(),
+        BlockedPasteIds::default(),
+        None,
+        AdaptiveBurstDefense::from_env(),
+        stream_store,
     )
 }
 
@@ -269,7 +290,7 @@ fn build_rocket_with_components(
     blocked_paste_ids: BlockedPasteIds,
     trusted_ip_header: Option<String>,
 ) -> Rocket<Build> {
-    build_rocket_with_components_and_burst(
+    build_rocket_with_components_full(
         store,
         api_key_store,
         paste_rate_limiter,
@@ -278,11 +299,12 @@ fn build_rocket_with_components(
         blocked_paste_ids,
         trusted_ip_header,
         AdaptiveBurstDefense::from_env(),
+        std::sync::Arc::new(StreamStore::new()),
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_rocket_with_components_and_burst(
+fn build_rocket_with_components_full(
     store: SharedPasteStore,
     api_key_store: SharedApiKeyStore,
     paste_rate_limiter: PasteRateLimiter,
@@ -291,6 +313,7 @@ fn build_rocket_with_components_and_burst(
     blocked_paste_ids: BlockedPasteIds,
     trusted_ip_header: Option<String>,
     burst_defense: AdaptiveBurstDefense,
+    stream_store: SharedStreamStore,
 ) -> Rocket<Build> {
     let tor_config = TorConfig::from_env();
     let rate_limiter: SharedRateLimiter = std::sync::Arc::new(RateLimiter::new());
@@ -318,6 +341,7 @@ fn build_rocket_with_components_and_burst(
 
     let rocket = rocket::custom(figment)
         .manage(store)
+        .manage(stream_store)
         .manage(default_anchor_relayer())
         .manage(tor_config)
         .manage(api_key_store)
@@ -415,6 +439,17 @@ fn build_rocket_with_components_and_burst(
                 agent_routes::mint_token_api,
                 agent_routes::list_tokens_api,
                 agent_routes::revoke_token_api,
+                streams::create_stream_api,
+                streams::append_stream_api,
+                streams::close_stream_api,
+                streams::get_stream_api,
+                streams::head_stream_api,
+                streams::raw_stream_api,
+                streams::head_stream_events_api,
+                streams::stream_events_api,
+                streams::head_stream_page,
+                streams::show_stream_page,
+                share_target_fallback,
                 spa_fallback
             ],
         );
@@ -4234,6 +4269,13 @@ async fn embedded_root_asset(asset: EmbeddedRootAsset) -> EmbeddedAsset {
 #[get("/static/view.css", rank = 20)]
 async fn static_view_css() -> EmbeddedAsset {
     embedded_view_css()
+}
+
+#[post("/share-target")]
+async fn share_target_fallback() -> rocket::response::Redirect {
+    // Fallback for browsers without service-worker interception: redirect to
+    // the composer without putting any shared payload into the URL.
+    rocket::response::Redirect::to("/")
 }
 
 #[get("/<_path..>", rank = 100)]

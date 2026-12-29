@@ -604,6 +604,14 @@
   }
 }
 
+/* Subtle flat diff tinting across light & dark themes. */
+.diff-line-add {
+  background: color-mix(in srgb, var(--color-accent) 10%, transparent);
+}
+.diff-line-del {
+  background: color-mix(in srgb, var(--color-danger) 11%, transparent);
+}
+
 /* Reserve space for the key field when a phone keyboard is open. */
 @container (max-height:340px) and (max-width:900px) {
   .dock:has(.options.expanded) .imports {

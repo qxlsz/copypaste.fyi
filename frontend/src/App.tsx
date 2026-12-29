@@ -18,6 +18,9 @@ import { useTheme } from "./theme/ThemeContext";
 const PasteViewPage = lazy(() =>
   import("./pages/PasteView").then((m) => ({ default: m.PasteViewPage })),
 );
+const StreamViewPage = lazy(() =>
+  import("./pages/StreamView").then((m) => ({ default: m.StreamViewPage })),
+);
 const StatsPage = lazy(() => import("./pages/Stats").then((m) => ({ default: m.StatsPage })));
 const DashboardPage = lazy(() =>
   import("./pages/Dashboard").then((m) => ({ default: m.DashboardPage })),
@@ -65,6 +68,14 @@ export function App() {
               element={
                 <ErrorBoundary>
                   <PasteViewPage />
+                </ErrorBoundary>
+              }
+            />
+            <Route
+              path="s/:id"
+              element={
+                <ErrorBoundary>
+                  <StreamViewPage />
                 </ErrorBoundary>
               }
             />
