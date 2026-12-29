@@ -29,6 +29,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - run: python3 scripts/lint-workflows.py
+      - run: python3 scripts/__tests__/fly-machines.test.py
+      - run: python3 scripts/__tests__/self-host.test.py
       - run: bash scripts/__tests__/bump-homebrew.test.sh
       - run: bash scripts/__tests__/formula.test.sh
       - run: bash scripts/__tests__/build-deb.test.sh

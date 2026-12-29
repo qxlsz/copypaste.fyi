@@ -3,7 +3,9 @@ services:
     build: .
     user: "65532:65532"
     ports:
-      - "8000:8000"
+      - target: 8000
+        published: "${COPYPASTE_HOST_PORT:-8000}"
+        host_ip: 127.0.0.1
     volumes:
       - data:/data
     environment:
@@ -13,7 +15,7 @@ services:
       COPYPASTE_PERSISTENCE_BACKEND: "${COPYPASTE_PERSISTENCE_BACKEND:-memory}"
       UPSTASH_REDIS_REST_URL: "${UPSTASH_REDIS_REST_URL:-}"
       UPSTASH_REDIS_REST_TOKEN: "${UPSTASH_REDIS_REST_TOKEN:-}"
-      COPYPASTE_ALLOWED_ORIGINS: "${COPYPASTE_ALLOWED_ORIGINS:-https://copypaste.fyi,https://www.copypaste.fyi,http://127.0.0.1:5173,http://localhost:5173}"
+      COPYPASTE_ALLOWED_ORIGINS: "${COPYPASTE_ALLOWED_ORIGINS:-http://127.0.0.1:${COPYPASTE_HOST_PORT:-8000},http://localhost:${COPYPASTE_HOST_PORT:-8000}}"
       COPYPASTE_RATE_LIMIT_CREATES: "${COPYPASTE_RATE_LIMIT_CREATES:-10}"
       COPYPASTE_RATE_LIMIT_READS: "${COPYPASTE_RATE_LIMIT_READS:-120}"
       COPYPASTE_BAN_AFTER: "${COPYPASTE_BAN_AFTER:-}"
@@ -44,7 +46,7 @@ services:
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "/usr/local/bin/copypaste", "healthcheck"]
-      interval: 30s
+      interval: 10s
       timeout: 5s
       start_period: 10s
       retries: 3
@@ -56,8 +58,8 @@ services:
     build:
       context: ./ocaml-crypto-verifier
       dockerfile: Dockerfile
-    expose:
-      - "8001"
+    environment:
+      HOST: "0.0.0.0"
     deploy:
       resources:
         limits:
@@ -69,8 +71,8 @@ services:
         aliases:
           - crypto-verifier.internal
     healthcheck:
-      test: ["CMD", "curl", "-sf", "http://localhost:8001/health"]
-      interval: 30s
+      test: ["CMD-SHELL", "curl -fsS --max-time 4 http://127.0.0.1:8001/health | grep -q '\"valid\":true'"]
+      interval: 10s
       timeout: 10s
       start_period: 5s
       retries: 3

@@ -7,7 +7,7 @@ COPY frontend/package*.json ./
 COPY frontend/scripts/ ./scripts/
 RUN --mount=type=cache,target=/root/.npm CI=true npm ci --prefer-offline
 COPY frontend/ ./
-RUN npm run build
+RUN npm run build -- --base=/static/dist/
 
 # ─── Stage 2: Build Rust binary ───────────────────────────────────────────────
 # Bootstrap from a tag available on both amd64 and arm64.
@@ -18,8 +18,9 @@ WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 COPY src/ ./src/
 COPY static/ ./static/
-# Frontend dist overlays static/dist; skills in static/ stay for include_str!.
+# Rocket embeds static/index.html at compile time and serves files under /static.
 COPY --from=frontend /app/frontend/dist ./static/dist/
+COPY --from=frontend /app/frontend/dist/index.html ./static/index.html
 RUN --mount=type=cache,target=/usr/local/cargo/registry cargo build --release --locked --bin copypaste
 # Prepare /data with correct ownership for distroless nonroot (UID 65532)
 RUN mkdir -p /data && chown 65532:65532 /data && chmod 0700 /data
@@ -28,7 +29,7 @@ RUN mkdir -p /data && chown 65532:65532 /data && chmod 0700 /data
 FROM gcr.io/distroless/cc-debian13:nonroot AS runtime
 COPY --from=builder --chown=65532:65532 /app/target/release/copypaste /usr/local/bin/copypaste
 COPY --from=builder --chown=65532:65532 /app/static /app/static
-COPY --from=builder /data /data
+COPY --from=builder --chown=65532:65532 --chmod=0700 /data /data
 
 WORKDIR /app
 VOLUME /data

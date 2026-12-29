@@ -1,0 +1,31 @@
+# Only build inputs for the combined self-host image. This file replaces
+# .dockerignore for Dockerfile, leaving the separate Fly build unchanged.
+**
+!Cargo.toml
+!Cargo.lock
+!src/**/*.rs
+!static/index.html
+!static/copypaste.json
+!static/grok-bot.md
+!static/llms.txt
+!static/view.css
+!frontend/package.json
+!frontend/package-lock.json
+!frontend/scripts/install_playwright.js
+!frontend/index.html
+!frontend/*.config.ts
+!frontend/*.config.js
+!frontend/tsconfig*.json
+!frontend/src/**/*.ts
+!frontend/src/**/*.tsx
+!frontend/src/**/*.css
+!frontend/public/.well-known/copypaste.json
+!frontend/public/*.svg
+!frontend/public/grok-bot.md
+!frontend/public/install.ps1
+!frontend/public/install.sh
+!frontend/public/llms.txt
+!frontend/public/robots.txt
+!frontend/public/site.webmanifest
+!frontend/public/sitemap.xml
+!frontend/public/theme-boot.js

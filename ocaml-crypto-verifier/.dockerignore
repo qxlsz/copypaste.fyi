@@ -1,9 +1,10 @@
-# Compose uses this directory as its own build context.
-**/.env
-**/.env.*
-**/*.token
-**/*.key
-**/*.pem
-**/secrets
-_build/
-_opam/
+# Compose builds this directory separately. Only copy verifier inputs.
+**
+!dune-project
+!crypto_verifier.opam
+!bin/dune
+!bin/*.ml
+!lib/dune
+!lib/*.ml
+!test/dune
+!test/*.ml

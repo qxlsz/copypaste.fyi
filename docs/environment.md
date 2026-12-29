@@ -9,8 +9,9 @@ secrets in browser builds, image arguments, command arguments or URLs.
 - **Compose** reads the root [example](../.env.example) when copied to `.env`.
   Shell values win. Only the interpolations in [docker-compose.yml](../docker-compose.yml)
   reach the app from that file. Empty values use the manifest fallback.
-  The example selects loopback browser origins for port 8000. Without it,
-  Compose allows the two public origins and localhost and 127.0.0.1 on port 5173.
+  Compose publishes only on 127.0.0.1. `COPYPASTE_HOST_PORT` (default 8000)
+  sets the published port and default localhost and 127.0.0.1 browser origins.
+  See the [local preflight and verification steps](self-host.md).
   Use a service environment override for extra settings such as
   `COPYPASTE_TRUSTED_IP_HEADER` or `COPYPASTE_FORCE_MEMORY`.
 - **Native server** reads the process environment. Select one TOML file via
