@@ -7,7 +7,7 @@ import { ErrorBoundary } from "./components/ErrorBoundary";
 import { Layout } from "./components/Layout";
 import { PasteFormPage } from "./pages/PasteForm";
 import { collectVisit } from "./lib/traffic";
-import { API_BASE, enableCreateChallenge } from "./api/client";
+import { enableCreateChallenge, fetchAuthProviders } from "./api/client";
 
 import { ThemeProvider } from "./theme/ThemeProvider";
 import { useTheme } from "./theme/ThemeContext";
@@ -34,14 +34,9 @@ const TrafficBeacon = () => {
     collectVisit(location.pathname);
   }, [location.pathname]);
   useEffect(() => {
-    void fetch(`${API_BASE}/auth/providers`, { credentials: "omit" })
-      .then((response) => (response.ok ? response.json() : null))
-      .then((body: { challenge?: boolean } | null) => {
-        enableCreateChallenge(Boolean(body?.challenge));
-      })
-      .catch(() => {
-        enableCreateChallenge(false);
-      });
+    void fetchAuthProviders().then((providers) => {
+      enableCreateChallenge(Boolean(providers?.challenge));
+    });
   }, []);
   return null;
 };
@@ -86,7 +81,7 @@ export function App() {
 
 const ThemedToaster = () => {
   const { theme } = useTheme();
-  return <Toaster richColors closeButton position="bottom-right" theme={theme} />;
+  return <Toaster richColors closeButton position="top-center" theme={theme} />;
 };
 
 export default function AppWithProviders() {

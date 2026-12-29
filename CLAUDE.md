@@ -31,9 +31,9 @@ copypaste.fyi is a Rust and React paste service. The public site is anonymous Ge
 
 ## Stack
 
-- Rust 2021, Rocket 0.5.1, Tokio
-- React 19, Vite 7, TypeScript, Tailwind CSS, Zustand, TanStack Query, Monaco Editor
-- OCaml 5.2, `mirage-crypto`, Cohttp/Lwt
+- Rust 2021 edition (1.89 minimum, 1.101.0 CI), Rocket 0.5.5, Tokio
+- React 19, Vite 8, TypeScript, Tailwind CSS, Zustand, TanStack Query, Monaco Editor
+- OCaml 5.5.2, `mirage-crypto`, Cohttp/Lwt
 - Optional Solidity anchor contract reached through an HTTP relayer
 - Distroless Docker runtime, Docker Compose, and Fly.io
 
@@ -121,7 +121,7 @@ Operations:
 
 - `GET /health`, `GET /api/health`: public liveness only; neither probes storage nor verifier
 - `GET /api/stats/summary`: process-local cache statistics
-- `GET /api/openapi.json`: self-contained OpenAPI JSON
+- `GET /api/openapi.json`: self-contained OpenAPI 3.1 JSON
 - `POST|GET|DELETE /api/admin/keys[/{id}]`: dynamic key management, available only with secure
   SQLite configuration
 - `GET|DELETE /api/admin/pastes/{id}`: exact-ID metadata inspection and deletion

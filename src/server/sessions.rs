@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use rand::{rngs::OsRng, RngCore};
+use rand::{rngs::SysRng, TryRng};
 use rocket::{
     http::Status,
     request::{FromRequest, Outcome},
@@ -74,7 +74,9 @@ impl SessionStore {
     /// Issue and remember a cryptographically random login challenge.
     pub fn issue_challenge(&self) -> String {
         let mut bytes = [0u8; 32];
-        OsRng.fill_bytes(&mut bytes);
+        SysRng
+            .try_fill_bytes(&mut bytes)
+            .expect("OS randomness unavailable");
         let challenge = URL_SAFE_NO_PAD.encode(bytes);
         self.insert_challenge_with_expiry(&challenge, current_timestamp() + CHALLENGE_TTL_SECS);
         challenge

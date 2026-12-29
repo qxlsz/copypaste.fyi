@@ -27,7 +27,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - run: python3 scripts/lint-workflows.py
       - run: bash scripts/__tests__/bump-homebrew.test.sh
       - run: bash scripts/__tests__/formula.test.sh
@@ -36,16 +36,28 @@ jobs:
       - run: bash scripts/__tests__/install.test.sh
       - run: bash scripts/__tests__/agent-setup.test.sh
       - run: bash scripts/__tests__/ci-gate.test.sh
+      - run: bash scripts/__tests__/environment.test.sh
+      - run: docker compose --env-file .env.example config --quiet
+
+  msrv:
+    name: Minimum Rust 1.89
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1  # stable
+        with:
+          toolchain: 1.89.0
+      - run: cargo check --locked --workspace --all-targets --all-features
 
   fmt:
     name: Rust fmt
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
-      - uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7  # stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1  # stable
         with:
-          toolchain: 1.88.0
+          toolchain: 1.101.0
           components: rustfmt
       - run: cargo fmt --all -- --check
 
@@ -54,47 +66,53 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
-      - uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7  # stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1  # stable
         with:
-          toolchain: 1.88.0
+          toolchain: 1.101.0
           components: clippy
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32  # v2
-      - uses: taiki-e/install-action@e24b8b7a939c6a537188f34a4163cb153dd85cf6  # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908  # v2.91.12
         with:
           tool: cargo-nextest,cargo-audit
       - run: cargo audit
-      - run: cargo clippy --all-targets --all-features -- -D warnings
-      - run: cargo nextest run --workspace --all-features
+      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - run: cargo nextest run --locked --workspace --all-features
 
   coverage:
     name: Coverage
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
-      - uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7  # stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1  # stable
         with:
-          toolchain: 1.88.0
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32  # v2
-      - uses: taiki-e/install-action@e24b8b7a939c6a537188f34a4163cb153dd85cf6  # v2
+          toolchain: 1.101.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908  # v2.91.12
         with:
           tool: cargo-nextest,cargo-llvm-cov
-      - run: cargo llvm-cov nextest --workspace --all-features --fail-under-lines 75 --lcov --output-path lcov.info
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
+      - run: cargo llvm-cov nextest --locked --workspace --all-features --fail-under-lines 75 --lcov --output-path lcov.info
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: coverage
           path: lcov.info
 
   frontend:
-    name: Frontend lint + tests
+    name: Frontend lint + tests (Node ${{ matrix.node }})
+    outputs:
+      node22: ${{ steps.passed.outputs.node22 }}
+      node26: ${{ steps.passed.outputs.node26 }}
+    strategy:
+      matrix:
+        node: ["22.24.0", "26.13.0"]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
         with:
-          node-version: "22"
+          node-version: ${{ matrix.node }}
           cache: npm
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci
@@ -109,13 +127,35 @@ jobs:
         working-directory: frontend
       - name: Verify canonical Vercel policy is synchronized
         run: cmp vercel.json frontend/vercel.json
+      # Each successful matrix leg contributes a distinct output.
+      - id: passed
+        env:
+          NODE_VERSION: ${{ matrix.node }}
+        run: echo "node${NODE_VERSION%%.*}=success" >> "$GITHUB_OUTPUT"
+
+  # Branch protection requires this exact name, even when the matrix is skipped.
+  frontend_required:
+    name: Frontend lint + tests
+    needs: frontend
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require both Node runs to pass
+        env:
+          RESULT: ${{ needs.frontend.result }}
+          NODE22: ${{ needs.frontend.outputs.node22 }}
+          NODE26: ${{ needs.frontend.outputs.node26 }}
+        run: |
+          echo "Frontend matrix: $RESULT, Node 22: ${NODE22:-missing}, Node 26: ${NODE26:-missing}"
+          [[ "$RESULT" == success && "$NODE22" == success && "$NODE26" == success ]]
 
   seo:
     name: SEO files
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - name: Public SEO files exist
         run: |
           test -f frontend/public/robots.txt

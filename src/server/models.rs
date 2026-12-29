@@ -219,6 +219,8 @@ pub struct CreatePasteRequest {
 pub struct CreatePasteApiSchema {
     pub content: String,
     pub format: Option<PasteFormat>,
+    /// Positive minutes until expiry. Omit to use the host default.
+    #[schema(minimum = 1)]
     pub retention_minutes: Option<u64>,
     pub encryption: Option<EncryptionRequest>,
     pub burn_after_reading: Option<bool>,
@@ -226,6 +228,8 @@ pub struct CreatePasteApiSchema {
     pub tor_access_only: Option<bool>,
     pub workspace: Option<String>,
     pub live: Option<bool>,
+    /// Request an optional shortUrl alias alongside the canonical shareableUrl.
+    pub short_link: Option<bool>,
 }
 
 /// Request body for `PUT /api/pastes/{id}` (update live paste content).

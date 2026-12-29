@@ -49,7 +49,7 @@ export const AboutPage = () => {
   return (
     <article className="mx-auto max-w-2xl space-y-10 pb-16">
       <header className="space-y-3">
-        <p className="text-sm text-muted-foreground">MIT. Self-host if you want the keys on your box.</p>
+        <p className="text-sm text-muted-foreground">About copypaste.fyi · MIT</p>
         <h1 className="text-3xl font-medium tracking-tight text-text">Same binary as this site</h1>
         <p className="text-base leading-relaxed text-muted-foreground">
           Type, get link, share. No listing. Run <code>copypaste serve</code> on a machine you
@@ -57,6 +57,14 @@ export const AboutPage = () => {
         </p>
       </header>
 
+      <section className="border-l-2 border-accent pl-5 space-y-2">
+        <h2 className="font-semibold text-lg">Share with an AI agent</h2>
+        <p className="leading-relaxed text-muted-foreground">
+          Choose AI agent in the editor or pipe text to <code>copypaste send --agent</code>.
+          The server encrypts the paste. Give the JSON receipt only to a trusted agent.
+          It includes the key the agent sends in the X-Paste-Key header.
+        </p>
+      </section>
       <dl className="divide-y divide-border">
         {features.map(([term, detail]) => (
           <div
@@ -113,7 +121,7 @@ export const AboutPage = () => {
    → encrypt                     Rust (aes-gcm · chacha20 · ml-kem)
    → verify                      optional OCaml check
    → store                       in-memory by default · Redis optional
-   → share                       /p/<id> — key travels in the #fragment`}
+   → share                       /p/<id> — send the key separately`}
         </pre>
         <p className="text-sm leading-relaxed text-muted-foreground">
           Plain honesty: when you supply an encryption key, the server performs the encryption — the

@@ -15,10 +15,10 @@ echo "Running cargo fmt..."
 cargo fmt --all
 
 echo "Running cargo clippy..."
-cargo clippy --all-targets -- -D warnings
+cargo clippy --locked --all-targets -- -D warnings
 
 echo "Building release binaries..."
-cargo build --release --all-targets
+cargo build --locked --release --all-targets
 
 popd >/dev/null
 

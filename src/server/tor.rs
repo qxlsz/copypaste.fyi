@@ -33,10 +33,157 @@ pub enum TorConfigError {
     NonUnicode(&'static str),
 }
 
+impl TorConfig {
+    pub fn from_env() -> Self {
+        Self::try_from_env().unwrap_or_else(|error| panic!("invalid Tor configuration: {error}"))
+    }
+
+    pub fn try_from_env() -> Result<Self, TorConfigError> {
+        let onion_host = optional_unicode_env("COPYPASTE_ONION_HOST")?;
+        let ingress_token = optional_unicode_env("COPYPASTE_ONION_INGRESS_TOKEN")?;
+
+        match (onion_host, ingress_token) {
+            (None, None) => Ok(Self {
+                onion_host: None,
+                ingress_token_digest: None,
+            }),
+            (Some(_), None) | (None, Some(_)) => Err(TorConfigError::IncompleteIngressPair),
+            (Some(onion_host), Some(ingress_token)) => {
+                let onion_host = normalize_onion_hostname(&onion_host)
+                    .ok_or(TorConfigError::InvalidOnionHost)?;
+                let ingress_token_digest = ingress_token_digest(&ingress_token)
+                    .ok_or(TorConfigError::InvalidIngressToken)?;
+                Ok(Self {
+                    onion_host: Some(onion_host),
+                    ingress_token_digest: Some(ingress_token_digest),
+                })
+            }
+        }
+    }
+
+    pub fn is_onion_host(&self, host: &str) -> bool {
+        let Some(normalized) = normalize_hostname(host) else {
+            return false;
+        };
+
+        self.onion_host
+            .as_deref()
+            .and_then(normalize_onion_hostname)
+            .is_some_and(|configured| normalized == configured)
+    }
+
+    fn is_trusted_onion_ingress(&self, host: &str, token: Option<&str>) -> bool {
+        if !self.is_onion_host(host) {
+            return false;
+        }
+
+        let (Some(expected), Some(candidate)) = (
+            self.ingress_token_digest,
+            token.and_then(ingress_token_digest),
+        ) else {
+            return false;
+        };
+
+        bool::from(expected.ct_eq(&candidate))
+    }
+}
+
+fn optional_unicode_env(name: &'static str) -> Result<Option<String>, TorConfigError> {
+    env::var_os(name)
+        .map(|value| {
+            value
+                .into_string()
+                .map_err(|_| TorConfigError::NonUnicode(name))
+                .map(|value| (!value.trim().is_empty()).then_some(value))
+        })
+        .transpose()
+        .map(Option::flatten)
+}
+
+fn ingress_token_digest(value: &str) -> Option<[u8; 32]> {
+    let bytes = value.as_bytes();
+    let is_header_safe = bytes.len() >= MIN_INGRESS_TOKEN_BYTES
+        && bytes.len() <= MAX_INGRESS_TOKEN_BYTES
+        && bytes.iter().all(|byte| byte.is_ascii_graphic());
+    is_header_safe.then(|| Sha256::digest(bytes).into())
+}
+
+fn normalize_hostname(value: &str) -> Option<String> {
+    let normalized = value.trim().trim_end_matches('.').to_ascii_lowercase();
+    (!normalized.is_empty()).then_some(normalized)
+}
+
+fn normalize_onion_hostname(value: &str) -> Option<String> {
+    let normalized = normalize_hostname(value)?;
+    let is_valid = normalized.ends_with(".onion")
+        && !normalized.contains(':')
+        && normalized.split('.').all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        });
+
+    is_valid.then_some(normalized)
+}
+
+#[derive(Debug, Clone)]
+pub struct OnionAccess {
+    is_onion: bool,
+    host: Option<String>,
+}
+
+impl OnionAccess {
+    pub fn is_onion(&self) -> bool {
+        self.is_onion
+    }
+
+    pub fn host(&self) -> Option<&str> {
+        self.host.as_deref()
+    }
+}
+
+fn header_host(request: &Request<'_>) -> Option<String> {
+    request
+        .host()
+        .and_then(|host| normalize_hostname(host.domain().as_str()))
+}
+
+fn ingress_token_header<'r>(request: &'r Request<'_>) -> Option<&'r str> {
+    let mut values = request.headers().get(ONION_INGRESS_HEADER);
+    let value = values.next()?;
+    values.next().is_none().then_some(value)
+}
+
+#[rocket::async_trait]
+impl<'r> FromRequest<'r> for OnionAccess {
+    type Error = ();
+
+    async fn from_request(request: &'r Request<'_>) -> Outcome<Self, Self::Error> {
+        let host = header_host(request);
+        let config = request
+            .rocket()
+            .state::<TorConfig>()
+            .cloned()
+            .unwrap_or(TorConfig {
+                onion_host: None,
+                ingress_token_digest: None,
+            });
+
+        let is_onion = host
+            .as_deref()
+            .map(|value| config.is_trusted_onion_ingress(value, ingress_token_header(request)))
+            .unwrap_or(false);
+
+        Outcome::Success(OnionAccess { is_onion, host })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use once_cell::sync::Lazy;
     use rocket::{
         get,
         http::{uri::Host, Header},
@@ -47,7 +194,7 @@ mod tests {
     use std::ffi::OsString;
     use std::sync::Mutex;
 
-    static ENV_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
     const TOR_ENV_VARS: [&str; 2] = ["COPYPASTE_ONION_HOST", "COPYPASTE_ONION_INGRESS_TOKEN"];
 
     struct EnvSnapshot(Vec<(&'static str, Option<OsString>)>);
@@ -345,153 +492,5 @@ mod tests {
             .dispatch();
         let body = response.into_string().expect("body");
         assert_eq!(body, "false|secure.onion");
-    }
-}
-
-impl TorConfig {
-    pub fn from_env() -> Self {
-        Self::try_from_env().unwrap_or_else(|error| panic!("invalid Tor configuration: {error}"))
-    }
-
-    pub fn try_from_env() -> Result<Self, TorConfigError> {
-        let onion_host = optional_unicode_env("COPYPASTE_ONION_HOST")?;
-        let ingress_token = optional_unicode_env("COPYPASTE_ONION_INGRESS_TOKEN")?;
-
-        match (onion_host, ingress_token) {
-            (None, None) => Ok(Self {
-                onion_host: None,
-                ingress_token_digest: None,
-            }),
-            (Some(_), None) | (None, Some(_)) => Err(TorConfigError::IncompleteIngressPair),
-            (Some(onion_host), Some(ingress_token)) => {
-                let onion_host = normalize_onion_hostname(&onion_host)
-                    .ok_or(TorConfigError::InvalidOnionHost)?;
-                let ingress_token_digest = ingress_token_digest(&ingress_token)
-                    .ok_or(TorConfigError::InvalidIngressToken)?;
-                Ok(Self {
-                    onion_host: Some(onion_host),
-                    ingress_token_digest: Some(ingress_token_digest),
-                })
-            }
-        }
-    }
-
-    pub fn is_onion_host(&self, host: &str) -> bool {
-        let Some(normalized) = normalize_hostname(host) else {
-            return false;
-        };
-
-        self.onion_host
-            .as_deref()
-            .and_then(normalize_onion_hostname)
-            .is_some_and(|configured| normalized == configured)
-    }
-
-    fn is_trusted_onion_ingress(&self, host: &str, token: Option<&str>) -> bool {
-        if !self.is_onion_host(host) {
-            return false;
-        }
-
-        let (Some(expected), Some(candidate)) = (
-            self.ingress_token_digest,
-            token.and_then(ingress_token_digest),
-        ) else {
-            return false;
-        };
-
-        bool::from(expected.ct_eq(&candidate))
-    }
-}
-
-fn optional_unicode_env(name: &'static str) -> Result<Option<String>, TorConfigError> {
-    env::var_os(name)
-        .map(|value| {
-            value
-                .into_string()
-                .map_err(|_| TorConfigError::NonUnicode(name))
-                .map(|value| (!value.trim().is_empty()).then_some(value))
-        })
-        .transpose()
-        .map(Option::flatten)
-}
-
-fn ingress_token_digest(value: &str) -> Option<[u8; 32]> {
-    let bytes = value.as_bytes();
-    let is_header_safe = bytes.len() >= MIN_INGRESS_TOKEN_BYTES
-        && bytes.len() <= MAX_INGRESS_TOKEN_BYTES
-        && bytes.iter().all(|byte| byte.is_ascii_graphic());
-    is_header_safe.then(|| Sha256::digest(bytes).into())
-}
-
-fn normalize_hostname(value: &str) -> Option<String> {
-    let normalized = value.trim().trim_end_matches('.').to_ascii_lowercase();
-    (!normalized.is_empty()).then_some(normalized)
-}
-
-fn normalize_onion_hostname(value: &str) -> Option<String> {
-    let normalized = normalize_hostname(value)?;
-    let is_valid = normalized.ends_with(".onion")
-        && !normalized.contains(':')
-        && normalized.split('.').all(|label| {
-            !label.is_empty()
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-        });
-
-    is_valid.then_some(normalized)
-}
-
-#[derive(Debug, Clone)]
-pub struct OnionAccess {
-    is_onion: bool,
-    host: Option<String>,
-}
-
-impl OnionAccess {
-    pub fn is_onion(&self) -> bool {
-        self.is_onion
-    }
-
-    pub fn host(&self) -> Option<&str> {
-        self.host.as_deref()
-    }
-}
-
-fn header_host(request: &Request<'_>) -> Option<String> {
-    request
-        .host()
-        .and_then(|host| normalize_hostname(host.domain().as_str()))
-}
-
-fn ingress_token_header<'r>(request: &'r Request<'_>) -> Option<&'r str> {
-    let mut values = request.headers().get(ONION_INGRESS_HEADER);
-    let value = values.next()?;
-    values.next().is_none().then_some(value)
-}
-
-#[rocket::async_trait]
-impl<'r> FromRequest<'r> for OnionAccess {
-    type Error = ();
-
-    async fn from_request(request: &'r Request<'_>) -> Outcome<Self, Self::Error> {
-        let host = header_host(request);
-        let config = request
-            .rocket()
-            .state::<TorConfig>()
-            .cloned()
-            .unwrap_or(TorConfig {
-                onion_host: None,
-                ingress_token_digest: None,
-            });
-
-        let is_onion = host
-            .as_deref()
-            .map(|value| config.is_trusted_onion_ingress(value, ingress_token_header(request)))
-            .unwrap_or(false);
-
-        Outcome::Success(OnionAccess { is_onion, host })
     }
 }

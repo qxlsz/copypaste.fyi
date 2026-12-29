@@ -5,12 +5,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use argon2::{
-    password_hash::{rand_core::OsRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
+    password_hash::{phc::PasswordHash, PasswordHasher, PasswordVerifier},
     Argon2,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use nanoid::nanoid;
-use rand::Rng;
+use rand::RngExt;
 use rocket::{
     http::Status,
     request::{FromRequest, Outcome},
@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
+use super::config::boolean_env;
 use super::sessions::SharedSessionStore;
 
 // ── Rate limiter ──────────────────────────────────────────────────────────────
@@ -112,7 +113,7 @@ impl Default for RateLimiter {
 
 // ── Scope ────────────────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ApiScope {
     Read,
@@ -213,7 +214,7 @@ impl StaticAuthTokens {
             static_token_env("COPYPASTE_AUTH_TOKEN"),
             static_token_env("COPYPASTE_ADMIN_TOKEN"),
         )
-        .with_required_write_auth(required_write_auth_from_env())
+        .with_required_write_auth(boolean_env("COPYPASTE_REQUIRE_WRITE_AUTH"))
         .with_session_writes(boolean_env("COPYPASTE_ALLOW_SESSION_WRITES"))
     }
 
@@ -238,21 +239,6 @@ impl StaticAuthTokens {
     pub fn with_session_writes(mut self, allowed: bool) -> Self {
         self.allow_session_writes = allowed;
         self
-    }
-}
-
-fn required_write_auth_from_env() -> bool {
-    boolean_env("COPYPASTE_REQUIRE_WRITE_AUTH")
-}
-
-fn boolean_env(name: &str) -> bool {
-    let Ok(value) = std::env::var(name) else {
-        return false;
-    };
-    match value.trim().to_ascii_lowercase().as_str() {
-        "" | "0" | "false" | "no" | "off" => false,
-        "1" | "true" | "yes" | "on" => true,
-        _ => panic!("{name} must be true or false"),
     }
 }
 
@@ -654,8 +640,8 @@ fn current_ts() -> i64 {
 }
 
 fn generate_api_key() -> String {
-    let bytes: Vec<u8> = rand::thread_rng()
-        .sample_iter(&rand::distributions::Standard)
+    let bytes: Vec<u8> = rand::rng()
+        .sample_iter(&rand::distr::StandardUniform)
         .take(32)
         .collect();
     format!("cp_{}", URL_SAFE_NO_PAD.encode(&bytes))
@@ -687,9 +673,8 @@ fn argon2_instance() -> Argon2<'static> {
 }
 
 fn hash_key(key: &str) -> Result<String, String> {
-    let salt = SaltString::generate(&mut OsRng);
     argon2_instance()
-        .hash_password(key.as_bytes(), &salt)
+        .hash_password(key.as_bytes())
         .map(|h| h.to_string())
         .map_err(|e| e.to_string())
 }

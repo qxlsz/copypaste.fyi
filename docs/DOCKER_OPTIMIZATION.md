@@ -3,11 +3,10 @@
 ## Current Optimizations ✅
 
 ### 1. **Layer Caching Strategy**
-- **Rust**: Dependencies are built separately from source code
-  - `Cargo.toml` and `Cargo.lock` copied first
-  - Dummy `main.rs` created to build dependencies
-  - Source code copied only after dependencies are cached
-  - Result: Dependencies only rebuild when `Cargo.lock` changes
+- The Fly builder fetches the locked Rust graph before copying application sources.
+  The combined image caches Cargo downloads and npm packages with BuildKit.
+  Both compile the real CLI with `--locked` and use Debian 13 builders and runtimes.
+  The combined runtime is distroless and runs as UID 65532.
 
 - **OCaml**: Similar dependency caching
   - `dune-project` and `.opam` files copied first
@@ -26,35 +25,16 @@
 
 ## Additional Speed Improvements
 
-### 4. **Use BuildKit** (Recommended)
-Enable Docker BuildKit for parallel builds and better caching:
+### 4. Build with BuildKit
 
-```bash
-# One-time setup
-export DOCKER_BUILDKIT=1
+Current Docker Engine and Docker Desktop releases use BuildKit. The combined
+image sets `CI=true` only for `npm ci` so the prepare hook skips downloading
+Playwright browsers into the build stage.
 
-# Or add to ~/.zshrc or ~/.bashrc
-echo 'export DOCKER_BUILDKIT=1' >> ~/.zshrc
-```
+### 5. Keep outputs outside cache mounts
 
-Build with BuildKit:
-```bash
-DOCKER_BUILDKIT=1 docker build -f Dockerfile.backend -t copypaste-backend .
-```
-
-### 5. **Use Docker Cache Mounts** (Advanced)
-Add cache mounts to Dockerfile for even faster builds:
-
-```dockerfile
-# In Rust builder stage
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/app/target \
-    cargo build --release --locked --bin copypaste
-
-# In OCaml builder stage  
-RUN --mount=type=cache,target=/home/opam/.opam \
-    opam install . --deps-only --yes
-```
+Cache dependency downloads. A cache mount on `/app/target` would hide the
+release binary from the final stage unless the build first copied it out.
 
 ### 6. **Use GitHub Actions Cache**
 Already configured in `.github/workflows/ci.yml`:
@@ -68,55 +48,23 @@ BuildKit automatically parallelizes independent stages:
 - Both complete before runtime stage
 
 ### 8. **Use Docker Compose for Local Development**
-Create `docker-compose.dev.yml`:
+Use the checked-in Compose file with the Docker Compose plugin. Validate the
+example without printing resolved values, then build the two local services.
 
-```yaml
-version: '3.8'
-services:
-  backend:
-    build:
-      context: .
-      dockerfile: Dockerfile.backend
-      cache_from:
-        - copypaste-backend:latest
-    volumes:
-      - ./src:/app/src:ro
-      - cargo-cache:/usr/local/cargo/registry
-      - target-cache:/app/target
-    ports:
-      - "8000:8000"
-      - "8001:8001"
-
-volumes:
-  cargo-cache:
-  target-cache:
+```bash
+docker compose --env-file .env.example config --quiet
+docker compose build
 ```
 
-### 9. **Remote Docker Cache** (CI/CD)
-For GitHub Actions, use registry caching:
+`scripts/run_docker.sh` validates your local configuration and starts Compose.
+The Dockerfile builds the frontend, so the host only needs Docker and Compose.
+Keep the verifier on the internal network.
 
-```yaml
-- name: Build Docker image
-  uses: docker/build-push-action@v5
-  with:
-    context: .
-    file: Dockerfile.backend
-    push: true
-    tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
-    cache-from: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache
-    cache-to: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache,mode=max
-```
+### 9. Remote Docker cache
 
-## Build Time Comparison
-
-### Before Optimization:
-- First build: ~15-20 minutes
-- Rebuild after code change: ~15-20 minutes (no caching)
-
-### After Optimization:
-- First build: ~15-20 minutes
-- Rebuild after code change: **~2-5 minutes** (dependencies cached)
-- Rebuild after dependency change: ~10-15 minutes
+The [publish](../.github/workflows/docker-publish.yml) and
+[release](../.github/workflows/release.yml) workflows use Buildx and the
+GitHub Actions cache backend for multi-platform builds.
 
 ## Quick Commands
 
@@ -151,7 +99,7 @@ docker buildx du
 
 1. ✅ **Keep dependencies stable** - Only update when necessary
 2. ✅ **Order Dockerfile instructions** - Most stable → most volatile
-3. ✅ **Use specific base image tags** - `rust:1.88` not `rust:latest`
+3. ✅ **Pin the builder toolchain** - Rust 1.101.0 via rustup on the multi-platform `rust:1.100.0-trixie` image
 4. ✅ **Minimize layer count** - Combine RUN commands where logical
 5. ✅ **Use .dockerignore** - Exclude unnecessary files
 6. ✅ **Enable BuildKit** - Parallel builds and better caching

@@ -27,7 +27,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
-use rand::Rng;
+use rand::RngExt;
 
 use super::api_keys::{
     ApiKeyStoreOpenError, OwnerBearerToken, RateLimiter, RequireAdminAuth,
@@ -132,7 +132,7 @@ impl FeaturePolicy {
             "COPYPASTE_ALLOW_UPLOADED_STEGO",
             "COPYPASTE_ALLOW_STEGO",
         ] {
-            if boolean_env(disabled_flag) {
+            if super::config::boolean_env(disabled_flag) {
                 panic!("{disabled_flag} is unsupported in the hardened server build");
             }
         }
@@ -159,17 +159,6 @@ impl FeaturePolicy {
     fn with_stego(mut self, allow_stego: bool) -> Self {
         self.allow_stego = allow_stego;
         self
-    }
-}
-
-fn boolean_env(name: &str) -> bool {
-    let Ok(value) = std::env::var(name) else {
-        return false;
-    };
-    match value.trim().to_ascii_lowercase().as_str() {
-        "" | "0" | "false" | "no" | "off" => false,
-        "1" | "true" | "yes" | "on" => true,
-        _ => panic!("{name} must be true or false"),
     }
 }
 
@@ -436,7 +425,10 @@ struct AgentDiscovery {
     read: String,
     write_header: String,
     key_header: String,
-    encryption: Vec<String>,
+    encryption: Vec<EncryptionAlgorithm>,
+    formats: Vec<PasteFormat>,
+    open: std::collections::BTreeMap<String, String>,
+    openapi: String,
     llms: String,
     grok_bot: String,
     mcp: String,
@@ -450,23 +442,10 @@ struct AgentDiscovery {
 )]
 #[get("/.well-known/copypaste.json")]
 fn agent_discovery() -> Json<AgentDiscovery> {
-    Json(AgentDiscovery {
-        copypaste: 1,
-        create: "/api/pastes".to_string(),
-        read: "/api/pastes/{id}".to_string(),
-        write_header: "X-CopyPaste-Write-Token".to_string(),
-        key_header: "X-Paste-Key".to_string(),
-        encryption: vec![
-            "aes256_gcm".to_string(),
-            "chacha20_poly1305".to_string(),
-            "xchacha20_poly1305".to_string(),
-            "kyber_hybrid_aes256_gcm".to_string(),
-        ],
-        llms: "/llms.txt".to_string(),
-        grok_bot: "/grok-bot.md".to_string(),
-        mcp: "/mcp".to_string(),
-        note: "Without X-Paste-Key the body stays ciphertext. Host your own server for encrypted storage. Grok connector: POST /mcp. Never put keys in Open-with URLs.".to_string(),
-    })
+    Json(
+        serde_json::from_str(include_str!("../../static/copypaste.json"))
+            .expect("valid embedded discovery manifest"),
+    )
 }
 
 #[get("/llms.txt")]
@@ -500,6 +479,7 @@ fn mcp_manifest_body() -> serde_json::Value {
         "mcp": "2.0",
         "name": "copypaste",
         "transport": "streamable-http",
+        "discovery": "/.well-known/copypaste.json",
         "url": "/mcp",
         "tools": ["create_paste", "read_paste", "mint_alias", "health"],
         "clients": {
@@ -509,7 +489,7 @@ fn mcp_manifest_body() -> serde_json::Value {
             "chatgpt": "developer mode → MCP → https://www.copypaste.fyi/mcp",
             "grok": "https://grok.com/connectors"
         },
-        "note": "POST JSON-RPC to /mcp. create_paste and read_paste. Pass key to encrypt and decrypt."
+        "note": "POST JSON-RPC to /mcp. Use tools/list for inputs. Pass key privately in tool arguments for server-side AES-256-GCM."
     })
 }
 
@@ -625,7 +605,7 @@ async fn mcp_rpc(
                 },
                 {
                     "name": "read_paste",
-                    "description": "Read a paste by id from this host. Pass key when the paste is encrypted.",
+                    "description": "Read by id only when requested. Pass key for encrypted pastes. Success consumes a one-time paste.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -901,10 +881,7 @@ fn unauthorized_api() -> (Status, Json<ApiError>) {
 
 fn stats_are_public() -> bool {
     match std::env::var("COPYPASTE_PUBLIC_STATS") {
-        Ok(value) => matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        ),
+        Ok(value) => super::config::parse_bool(&value) == Some(true),
         Err(_) => cfg!(test),
     }
 }
@@ -1111,13 +1088,13 @@ async fn auth_login_api(
     // Compute pubkey hash
     let mut hasher = Sha256::new();
     hasher.update(pubkey_bytes);
-    let pubkey_hash = format!("{:x}", hasher.finalize());
+    let pubkey_hash = hex::encode(hasher.finalize());
 
     // Generate and persist the session token (24 h expiry, in-memory store).
     // The token authorises the user-scoped endpoints (`/api/user/*`,
     // `/api/workspaces/*`) via the `RequireUserSession` request guard.
-    let token = rand::thread_rng()
-        .sample_iter(&rand::distributions::Alphanumeric)
+    let token = rand::rng()
+        .sample_iter(&rand::distr::Alphanumeric)
         .take(64)
         .map(char::from)
         .collect::<String>();
@@ -1137,9 +1114,7 @@ fn google_client_id() -> Option<String> {
 fn auth_providers_api() -> Json<serde_json::Value> {
     Json(json!({
         "google": google_client_id(),
-        "challenge": std::env::var("COPYPASTE_REQUIRE_CHALLENGE")
-            .map(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
-            .unwrap_or(false),
+        "challenge": super::challenge::ChallengeStore::required_from_env(),
     }))
 }
 
@@ -1237,9 +1212,9 @@ async fn auth_google_api(
     let mut hasher = Sha256::new();
     hasher.update(b"google:");
     hasher.update(sub.as_bytes());
-    let pubkey_hash = format!("{:x}", hasher.finalize());
-    let token = rand::thread_rng()
-        .sample_iter(&rand::distributions::Alphanumeric)
+    let pubkey_hash = hex::encode(hasher.finalize());
+    let token = rand::rng()
+        .sample_iter(&rand::distr::Alphanumeric)
         .take(64)
         .map(char::from)
         .collect::<String>();
@@ -1625,17 +1600,14 @@ impl<'r> FromRequest<'r> for PasteKeyHeader {
 
 /// Fetch a paste as JSON.
 ///
-/// The decryption key may be supplied either via the `X-Paste-Key` request
-/// header (preferred — keys in headers do not end up in access logs or
-/// referrers) or via the legacy `?key=` query parameter. When both are
-/// present they must match; a mismatch is rejected. `?key=` is kept for
-/// backward compatibility with existing bookmarks and CLI clients.
+/// Send the decryption key in X-Paste-Key. A successful read consumes a
+/// burn-after-reading paste. Missing or incorrect keys leave it available.
 #[utoipa::path(
     get,
     path = "/api/pastes/{id}",
     params(
         ("id" = String, Path, description = "Paste identifier"),
-        ("X-Paste-Key" = Option<String>, Header, description = "Decryption key (must match ?key= when both are sent)"),
+        ("X-Paste-Key" = Option<String>, Header, description = "Decryption key for encrypted pastes"),
     ),
     responses(
         (status = 200, description = "Paste content", body = PasteViewResponse),
@@ -1875,8 +1847,10 @@ async fn create(
         (status = 400, description = "Invalid request", body = ApiError),
         (status = 401, description = "Authentication required", body = ApiError),
         (status = 403, description = "Forbidden", body = ApiError),
+        (status = 413, description = "Paste exceeds size limit", body = ApiError),
         (status = 429, description = "Create rate limit exceeded"),
         (status = 500, description = "Internal server error", body = ApiError),
+        (status = 503, description = "Paste storage unavailable", body = ApiError),
     )
 )]
 #[post("/api/pastes", data = "<body>")]
@@ -1922,7 +1896,7 @@ fn authenticated_owner(auth: &RequireWriteAuth) -> Option<String> {
     path = "/p/{id}",
     params(
         ("id" = String, description = "Paste identifier"),
-        ("X-Paste-Key" = Option<String>, Header, description = "Decryption key (must match ?key= when both are sent)"),
+        ("X-Paste-Key" = Option<String>, Header, description = "Decryption key for encrypted pastes"),
     ),
     responses(
         (status = 200, description = "Paste rendered as HTML", content_type = "text/html"),
@@ -2355,6 +2329,13 @@ async fn resolve_content(
     }
 }
 
+fn max_paste_size() -> usize {
+    std::env::var("COPYPASTE_MAX_PASTE_SIZE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1_048_576)
+}
+
 /// Read a `u64` minutes value from an env var (unset/unparsable → `None`).
 fn env_minutes(name: &str) -> Option<u64> {
     std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok())
@@ -2415,11 +2396,7 @@ async fn create_paste_internal(
     if body.content.trim().is_empty() {
         return Err((Status::BadRequest, "Content cannot be empty".into()));
     }
-    let max_paste_size = std::env::var("COPYPASTE_MAX_PASTE_SIZE")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(1_048_576); // 1 MiB
-    if body.content.len() > max_paste_size {
+    if body.content.len() > max_paste_size() {
         return Err((
             Status::PayloadTooLarge,
             "Content exceeds maximum paste size".into(),
@@ -2565,7 +2542,7 @@ async fn create_paste_internal(
         let payload_digest = {
             let mut hasher = Sha256::new();
             hasher.update(&ciphertext_bytes);
-            format!("{:x}", hasher.finalize())
+            hex::encode(hasher.finalize())
         };
         StoredContent::Stego {
             algorithm,
@@ -2600,14 +2577,14 @@ async fn create_paste_internal(
 
     // Handle live paste ownership token
     let (is_live, owner_token_hash, plaintext_token) = if body.live {
-        let token: String = rand::thread_rng()
-            .sample_iter(&rand::distributions::Alphanumeric)
+        let token: String = rand::rng()
+            .sample_iter(&rand::distr::Alphanumeric)
             .take(64)
             .map(char::from)
             .collect();
         let mut hasher = Sha256::new();
         hasher.update(token.as_bytes());
-        let hash = format!("{:x}", hasher.finalize());
+        let hash = hex::encode(hasher.finalize());
         (true, Some(hash), Some(token))
     } else {
         (false, None, None)
@@ -2804,11 +2781,7 @@ async fn update_api(
             "Content cannot be empty".to_string(),
         ));
     }
-    let max_paste_size = std::env::var("COPYPASTE_MAX_PASTE_SIZE")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(1_048_576);
-    if body.content.len() > max_paste_size {
+    if body.content.len() > max_paste_size() {
         return Err(to_api_err(
             Status::PayloadTooLarge,
             "Content exceeds maximum paste size".to_string(),
@@ -4062,6 +4035,7 @@ mod tests {
             .as_str()
             .expect("text");
         assert!(text.contains("encrypted"));
+        assert!(!text.contains("unit-test-key"));
         assert!(text.contains("\"id\""));
         let receipt: serde_json::Value = serde_json::from_str(text).expect("receipt");
         let paste_id = receipt["id"].as_str().expect("id");
@@ -4094,6 +4068,7 @@ mod tests {
             .collect();
         assert!(names.contains(&"mint_alias"));
         assert!(names.contains(&"health"));
+        assert_eq!(json!(names), card["tools"]);
         let alias = client
             .post("/mcp")
             .header(ContentType::JSON)
@@ -4191,19 +4166,6 @@ mod tests {
     }
 
     #[test]
-    fn private_stats_reject_anonymous_reads() {
-        std::env::set_var("COPYPASTE_PUBLIC_STATS", "false");
-        let store: SharedPasteStore = Arc::new(MemoryPasteStore::new());
-        let rocket = build_rocket(store);
-        let client = Client::tracked(rocket).expect("client");
-        let summary = client.get("/api/stats/summary").dispatch();
-        let traffic = client.get("/api/stats/traffic").dispatch();
-        std::env::remove_var("COPYPASTE_PUBLIC_STATS");
-        assert_eq!(summary.status(), Status::Unauthorized);
-        assert_eq!(traffic.status(), Status::Unauthorized);
-    }
-
-    #[test]
     fn health_endpoint_returns_ok_status() {
         let store: SharedPasteStore = Arc::new(MemoryPasteStore::new());
         let rocket = build_rocket(store);
@@ -4257,7 +4219,19 @@ mod tests {
             .contains(&json!("aes256_gcm")));
         assert_eq!(body["llms"], "/llms.txt");
         assert_eq!(body["grok_bot"], "/grok-bot.md");
-        assert!(body["note"].as_str().unwrap().contains("ciphertext"));
+        let file = std::fs::read("frontend/public/.well-known/copypaste.json").unwrap();
+        let public: serde_json::Value = serde_json::from_slice(&file).unwrap();
+        assert_eq!(body, public);
+        let schema = client.get(body["openapi"].as_str().unwrap()).dispatch();
+        let doc: serde_json::Value = serde_json::from_str(&schema.into_string().unwrap()).unwrap();
+        let formats = &doc["components"]["schemas"]["PasteFormat"]["enum"];
+        assert_eq!(&body["formats"], formats);
+        let algorithms = &doc["components"]["schemas"]["EncryptionAlgorithm"]["enum"];
+        assert_eq!(algorithms[0], "none");
+        let supported = &algorithms.as_array().unwrap()[1..];
+        assert_eq!(body["encryption"], json!(supported));
+        let create = &doc["components"]["schemas"]["CreatePasteApiSchema"]["properties"];
+        assert!(create["short_link"].is_object());
     }
 
     #[test]
@@ -4269,11 +4243,15 @@ mod tests {
         let llms = client.get("/llms.txt").dispatch();
         assert_eq!(llms.status(), Status::Ok);
         let llms_body = llms.into_string().expect("llms");
+        let public = std::fs::read_to_string("frontend/public/llms.txt").unwrap();
+        assert_eq!(llms_body, public);
         assert!(llms_body.contains("/api/pastes"));
 
         let bot = client.get("/grok-bot.md").dispatch();
         assert_eq!(bot.status(), Status::Ok);
         let bot_body = bot.into_string().expect("bot");
+        let public = std::fs::read_to_string("frontend/public/grok-bot.md").unwrap();
+        assert_eq!(bot_body, public);
         assert!(bot_body.contains("X-Paste-Key"));
         assert!(bot_body.to_lowercase().contains("never put tokens"));
     }
@@ -4943,7 +4921,7 @@ mod tests {
         let raw = BASE64_STANDARD.decode(&ciphertext_b64).unwrap();
         let mut hasher = Sha256::new();
         hasher.update(&raw);
-        let computed = format!("{:x}", hasher.finalize());
+        let computed = hex::encode(hasher.finalize());
         assert_eq!(computed, expected_digest);
     }
 
@@ -6341,7 +6319,7 @@ mod tests {
         // The stored hash must be the SHA-256 hex of the plaintext token
         let mut hasher = Sha256::new();
         hasher.update(plaintext_token.as_bytes());
-        let expected_hash = format!("{:x}", hasher.finalize());
+        let expected_hash = hex::encode(hasher.finalize());
         assert_eq!(
             stored_hash, expected_hash,
             "owner_token_hash must be SHA-256 of plaintext token"

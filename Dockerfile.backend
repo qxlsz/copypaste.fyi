@@ -1,7 +1,10 @@
 # Backend-only Dockerfile for Fly.io deployments
 # Now includes both Rust backend and OCaml crypto verifier
 
-FROM rust:1.88 AS rust-builder
+# Bootstrap from a tag available on both amd64 and arm64.
+FROM rust:1.100.0-trixie AS rust-builder
+ENV RUSTUP_TOOLCHAIN=1.101.0
+RUN rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
 WORKDIR /app
 
 # Build args for version info (GIT_COMMIT_MESSAGE intentionally omitted —
@@ -12,14 +15,9 @@ RUN apt-get update \
     && apt-get install --no-install-recommends -y pkg-config libssl-dev \
     && rm -rf /var/lib/apt/lists/*
 
-# Copy only dependency files first for better caching
+# Cache downloads separately. Compile once, with the real library and CLI.
 COPY Cargo.toml Cargo.lock ./
-RUN mkdir -p src && echo "fn main() {}" > src/main.rs
 RUN cargo fetch --locked
-
-# Build dependencies only (cached layer)
-RUN cargo build --release --locked --bin copypaste || true
-RUN rm -rf src
 
 # Now copy actual source code
 COPY src ./src
@@ -33,7 +31,7 @@ ENV GIT_COMMIT=${GIT_COMMIT}
 RUN cargo build --release --locked --bin copypaste
 
 # OCaml builder stage
-FROM ocaml/opam:debian-12-ocaml-5.2 AS ocaml-builder
+FROM ocaml/opam:debian-13-ocaml-5.5 AS ocaml-builder
 
 # Install system dependencies
 RUN sudo apt-get update && sudo apt-get install -y \
@@ -42,33 +40,34 @@ RUN sudo apt-get update && sudo apt-get install -y \
     libgmp-dev \
     && sudo rm -rf /var/lib/apt/lists/*
 
-WORKDIR /app/ocaml-crypto-verifier
+RUN mkdir -p /home/opam/ocaml-crypto-verifier
+WORKDIR /home/opam/ocaml-crypto-verifier
 
 # Copy only dependency files first for better caching
-COPY ocaml-crypto-verifier/dune-project ocaml-crypto-verifier/crypto_verifier.opam ./
+COPY --chown=opam:opam ocaml-crypto-verifier/dune-project ocaml-crypto-verifier/crypto_verifier.opam ./
 
 # Update opam and install OCaml dependencies (system deps already installed above)
 RUN opam update && opam install . --deps-only --yes
 
 # Now copy source code
-COPY ocaml-crypto-verifier/ ./
+COPY --chown=opam:opam ocaml-crypto-verifier/ ./
 
 # Build the OCaml application (only this layer rebuilds when code changes)
 RUN opam exec -- dune build @install
 
 # Runtime stage
-FROM debian:bookworm-slim AS runtime
+FROM debian:trixie-slim AS runtime
 WORKDIR /app
 
 RUN apt-get update \
-    && apt-get install --no-install-recommends -y ca-certificates tzdata curl \
+    && apt-get install --no-install-recommends -y ca-certificates tzdata curl libgmp10 libssl3t64 \
     && rm -rf /var/lib/apt/lists/*
 
 # Copy Rust binary
 COPY --from=rust-builder /app/target/release/copypaste /usr/local/bin/copypaste
 
 # Copy OCaml binary
-COPY --from=ocaml-builder /app/ocaml-crypto-verifier/_build/install/default/bin/crypto_verifier_server /usr/local/bin/crypto-verifier
+COPY --from=ocaml-builder /home/opam/ocaml-crypto-verifier/_build/install/default/bin/crypto_verifier_server /usr/local/bin/crypto-verifier
 
 # Copy static assets
 COPY --from=rust-builder /app/static ./static
@@ -113,7 +112,6 @@ LABEL org.opencontainers.image.revision="${GIT_COMMIT}"
 
 ENV ROCKET_ADDRESS=0.0.0.0
 ENV ROCKET_PORT=8000
-ENV COPYPASTE_VERSION=0.1.0-docker
 EXPOSE 8000 8001
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \

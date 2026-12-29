@@ -1,7 +1,7 @@
 use crate::AttestationRequirement;
 use base64::Engine;
 use data_encoding::BASE32;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use rocket::serde::{Deserialize, Serialize};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
@@ -198,7 +198,7 @@ fn decode_totp_secret(secret: &str) -> Option<Vec<u8>> {
 }
 
 fn totp_code(secret: &[u8], counter: u64, digits: u32) -> Option<String> {
-    let mut mac = <HmacSha1 as Mac>::new_from_slice(secret).ok()?;
+    let mut mac = <HmacSha1 as KeyInit>::new_from_slice(secret).ok()?;
     mac.update(&counter.to_be_bytes());
     let result = mac.finalize().into_bytes();
     let offset = (result[result.len() - 1] & 0x0f) as usize;

@@ -1,57 +1,25 @@
 #!/bin/bash
+# Smoke-test a local verifier with disposable inputs only.
+set -euo pipefail
 
-# Test script for OCaml crypto verifier
+base="http://127.0.0.1:${PORT:-8001}"
 
-echo "Testing OCaml Crypto Verifier..."
+check_response() {
+    local path=$1 expected=$2 response
+    shift 2
+    response=$(curl --fail --silent --show-error --max-time 10 "$base/$path" "$@")
+    if ! grep -Eq "$expected" <<<"$response"; then
+        echo "Unexpected response from /$path" >&2
+        exit 1
+    fi
+    echo "/$path passed"
+}
 
-# Test health endpoint
-echo "Testing health endpoint..."
-HEALTH_RESPONSE=$(curl -s http://localhost:8001/health)
-if [ $? -eq 0 ]; then
-    echo "✓ Health check passed"
-    echo "Response: $HEALTH_RESPONSE"
-else
-    echo "✗ Health check failed"
-    exit 1
-fi
-
-# Test encryption verification with invalid data (should fail gracefully)
-echo "Testing encryption verification endpoint..."
-ENCRYPTION_PAYLOAD='{
-  "algorithm": "aes256_gcm",
-  "plaintext": "Hello, World!",
-  "ciphertext": "dGVzdA==",  # base64 "test"
-  "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
-  "nonce": "000102030405060708090a0b"
-}'
-ENCRYPTION_RESPONSE=$(curl -s -X POST http://localhost:8001/verify/encryption \
-    -H "Content-Type: application/json" \
-    -d "$ENCRYPTION_PAYLOAD")
-if [ $? -eq 0 ]; then
-    echo "✓ Encryption verification endpoint responded"
-    echo "Response: $ENCRYPTION_RESPONSE"
-else
-    echo "✗ Encryption verification endpoint failed"
-    exit 1
-fi
-
-# Test signature verification with invalid data (should fail gracefully)
-echo "Testing signature verification endpoint..."
-SIGNATURE_PAYLOAD='{
-  "algorithm": "ed25519",
-  "message": "Hello, World!",
-  "signature": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
-  "public_key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
-}'
-SIGNATURE_RESPONSE=$(curl -s -X POST http://localhost:8001/verify/signature \
-    -H "Content-Type: application/json" \
-    -d "$SIGNATURE_PAYLOAD")
-if [ $? -eq 0 ]; then
-    echo "✓ Signature verification endpoint responded"
-    echo "Response: $SIGNATURE_RESPONSE"
-else
-    echo "✗ Signature verification endpoint failed"
-    exit 1
-fi
-
-echo "All tests passed! 🎉"
+check_response health '"status"[[:space:]]*:[[:space:]]*"healthy"'
+invalid='"valid"[[:space:]]*:[[:space:]]*false'
+check_response verify/encryption "$invalid" -H 'Content-Type: application/json' \
+    --data '{"algorithm":"aes256_gcm","plaintext":"test","ciphertext":"dGVzdA==","key":"example","nonce":"AAAA","salt":"AAAA"}'
+check_response verify/signature "$invalid" -H 'Content-Type: application/json' \
+    --data '{"algorithm":"ed25519","message":"test","signature":"AAAA","public_key":"AAAA"}'
+check_response verify/encryption "$invalid" -H 'Content-Type: application/json' \
+    --data 'malformed'

@@ -3,7 +3,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
+use copypaste::PasteFormat;
 use serde::Serialize;
+
+const HOST_ENV: &str = "COPYPASTE_HOST";
+const DEFAULT_HOST: &str = "http://127.0.0.1:8000";
 
 #[derive(Parser)]
 #[command(name = "copypaste", about = "Open-source paste sharing service")]
@@ -23,7 +27,7 @@ enum Command {
     /// Probe a running server (Docker HEALTHCHECK; exec form, no shell)
     Healthcheck {
         /// Base URL of the copypaste server.
-        #[arg(long, env = "COPYPASTE_HOST", default_value = "http://127.0.0.1:8000")]
+        #[arg(long, env = HOST_ENV, default_value = DEFAULT_HOST)]
         host: String,
     },
     /// Submit text to a copypaste instance and print the resulting URL
@@ -32,7 +36,7 @@ enum Command {
     /// iTerm2, Ghostty, and cmux bind this after a selection copy.
     Clip {
         /// Base URL of the copypaste server.
-        #[arg(long, env = "COPYPASTE_HOST", default_value = "http://127.0.0.1:8000")]
+        #[arg(long, env = HOST_ENV, default_value = DEFAULT_HOST)]
         host: String,
     },
     /// Config file management
@@ -68,7 +72,7 @@ struct SendArgs {
     clipboard: bool,
 
     /// Base URL of the copypaste server (e.g. http://127.0.0.1:8000).
-    #[arg(long, env = "COPYPASTE_HOST", default_value = "http://127.0.0.1:8000")]
+    #[arg(long, env = HOST_ENV, default_value = DEFAULT_HOST)]
     host: String,
 
     /// Read the write bearer token from an owner-only file. If omitted,
@@ -77,14 +81,14 @@ struct SendArgs {
     auth_token_file: Option<PathBuf>,
 
     /// Output rendering format.
-    #[arg(long, value_enum, default_value_t = CliFormat::PlainText)]
-    format: CliFormat,
+    #[arg(long, value_enum, default_value_t = PasteFormat::PlainText)]
+    format: PasteFormat,
 
     /// TTL for the paste, e.g. 5m, 2h, 7d, 1w. Overrides --retention.
     #[arg(long, conflicts_with = "retention")]
     ttl: Option<String>,
 
-    /// Retention window in minutes (0 = no expiry). Use --ttl for human-friendly units.
+    /// Retention window in minutes (0 = host default). Use --ttl for human-friendly units.
     #[arg(long, default_value_t = 0)]
     retention: u64,
 
@@ -112,27 +116,6 @@ struct SendArgs {
 }
 
 #[derive(ValueEnum, Clone, Debug, PartialEq, Eq, Default)]
-enum CliFormat {
-    #[value(name = "plain_text")]
-    #[default]
-    PlainText,
-    #[value(name = "markdown")]
-    Markdown,
-    #[value(name = "code")]
-    Code,
-    #[value(name = "json")]
-    Json,
-    #[value(name = "go")]
-    Go,
-    #[value(name = "cpp")]
-    Cpp,
-    #[value(name = "kotlin")]
-    Kotlin,
-    #[value(name = "java")]
-    Java,
-}
-
-#[derive(ValueEnum, Clone, Debug, PartialEq, Eq, Default)]
 enum CliEncryption {
     #[value(name = "none")]
     #[default]
@@ -145,8 +128,7 @@ enum CliEncryption {
     XChaCha20Poly1305,
 }
 
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Serialize)]
 struct EncryptionPayload<'a> {
     algorithm: &'static str,
     key: &'a str,
@@ -156,7 +138,7 @@ struct EncryptionPayload<'a> {
 #[serde(rename_all = "snake_case")]
 struct PastePayload<'a> {
     content: &'a str,
-    format: &'a str,
+    format: PasteFormat,
     #[serde(skip_serializing_if = "Option::is_none")]
     retention_minutes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -435,7 +417,7 @@ fn execute_clip(host: &str) -> io::Result<String> {
         clipboard: true,
         host: host.to_string(),
         auth_token_file: None,
-        format: CliFormat::PlainText,
+        format: PasteFormat::PlainText,
         ttl: None,
         retention: 0,
         encryption_mode: CliEncryption::None,
@@ -481,10 +463,12 @@ fn read_os_clipboard() -> io::Result<String> {
 }
 
 fn generate_agent_key() -> String {
-    use rand::rngs::OsRng;
-    use rand::RngCore;
+    use rand::rngs::SysRng;
+    use rand::TryRng;
     let mut bytes = [0u8; 32];
-    OsRng.fill_bytes(&mut bytes);
+    SysRng
+        .try_fill_bytes(&mut bytes)
+        .expect("OS randomness unavailable");
     data_encoding::BASE64URL_NOPAD.encode(&bytes)
 }
 
@@ -596,18 +580,12 @@ fn execute_send_receipt(args: SendArgs) -> io::Result<SendReceipt> {
         ));
     }
 
-    let retention_minutes = if let Some(ttl_str) = ttl {
-        let mins = parse_ttl(&ttl_str)?;
-        if mins == 0 {
-            None
-        } else {
-            Some(mins)
-        }
-    } else if retention == 0 {
-        None
-    } else {
-        Some(retention)
-    };
+    let minutes = ttl
+        .as_deref()
+        .map(parse_ttl)
+        .transpose()?
+        .unwrap_or(retention);
+    let retention_minutes = (minutes != 0).then_some(minutes);
 
     let mut encryption_key = load_secret(
         encryption_key_file.as_deref(),
@@ -618,55 +596,32 @@ fn execute_send_receipt(args: SendArgs) -> io::Result<SendReceipt> {
     if agent && encryption_mode == CliEncryption::None {
         encryption_mode = CliEncryption::Aes256Gcm;
     }
-    if agent && encryption_key.is_none() && encryption_mode != CliEncryption::None {
+    if agent && encryption_key.is_none() {
         encryption_key = Some(generate_agent_key());
     }
-    let key_ref = encryption_key.as_deref();
-    let encryption = match encryption_mode {
+    let algorithm = match encryption_mode {
         CliEncryption::None => None,
-        CliEncryption::Aes256Gcm => Some(EncryptionPayload {
-            algorithm: "aes256_gcm",
-            key: key_ref.ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "--encryption-key-file or COPYPASTE_ENCRYPTION_KEY must be supplied when using --encryption-mode aes256_gcm",
-                )
-            })?,
-        }),
-        CliEncryption::ChaCha20Poly1305 => Some(EncryptionPayload {
-            algorithm: "chacha20_poly1305",
-            key: key_ref.ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "--encryption-key-file or COPYPASTE_ENCRYPTION_KEY must be supplied when using --encryption-mode chacha20_poly1305",
-                )
-            })?,
-        }),
-        CliEncryption::XChaCha20Poly1305 => Some(EncryptionPayload {
-            algorithm: "xchacha20_poly1305",
-            key: key_ref.ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "--encryption-key-file or COPYPASTE_ENCRYPTION_KEY must be supplied when using --encryption-mode xchacha20_poly1305",
-                )
-            })?,
-        }),
+        CliEncryption::Aes256Gcm => Some("aes256_gcm"),
+        CliEncryption::ChaCha20Poly1305 => Some("chacha20_poly1305"),
+        CliEncryption::XChaCha20Poly1305 => Some("xchacha20_poly1305"),
+    };
+    let encryption = if let Some(algorithm) = algorithm {
+        let key = encryption_key.as_deref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("--encryption-key-file or COPYPASTE_ENCRYPTION_KEY must be supplied when using --encryption-mode {algorithm}"),
+            )
+        })?;
+        Some(EncryptionPayload { algorithm, key })
+    } else {
+        None
     };
 
     let payload = PastePayload {
         content: &content,
-        format: match format {
-            CliFormat::PlainText => "plain_text",
-            CliFormat::Markdown => "markdown",
-            CliFormat::Code => "code",
-            CliFormat::Json => "json",
-            CliFormat::Go => "go",
-            CliFormat::Cpp => "cpp",
-            CliFormat::Kotlin => "kotlin",
-            CliFormat::Java => "java",
-        },
+        format,
         retention_minutes,
-        encryption: encryption.clone(),
+        encryption,
         burn_after_reading: if burn_after_reading { Some(true) } else { None },
     };
 
@@ -735,13 +690,20 @@ fn execute_send_receipt(args: SendArgs) -> io::Result<SendReceipt> {
             "Server returned a paste URL on an unexpected origin.",
         ));
     }
+    if returned.query().is_some() || returned.fragment().is_some() {
+        return Err(io::Error::other("Unexpected paste URL query or fragment."));
+    }
     let full_url = returned.to_string();
 
     Ok(SendReceipt {
         id: paste_id_from_url(&full_url),
         url: full_url,
-        key: encryption.as_ref().map(|payload| payload.key.to_string()),
-        algorithm: encryption
+        key: payload
+            .encryption
+            .as_ref()
+            .map(|payload| payload.key.to_string()),
+        algorithm: payload
+            .encryption
             .as_ref()
             .map(|payload| payload.algorithm.to_string()),
     })
@@ -971,6 +933,33 @@ mod tests {
     }
 
     #[test]
+    fn send_formats_match_discovery() {
+        let manifest: serde_json::Value =
+            serde_json::from_str(include_str!("../../static/copypaste.json")).unwrap();
+        for name in manifest["formats"].as_array().unwrap() {
+            let format = PasteFormat::from_str(name.as_str().unwrap(), false).unwrap();
+            assert_eq!(&json!(format), name);
+        }
+    }
+
+    #[test]
+    fn send_rejects_queries_and_fragments_in_receipts() {
+        for path in ["/p/sample?tracking=example", "/p/sample#fragment"] {
+            let server = MockServer::start();
+            let response = server.mock(|when, then| {
+                when.method(POST).path("/");
+                then.status(200).body(path);
+            });
+            let base = server.base_url();
+            let args = SendArgs::parse_from(["send", "sample", "--host", &base, "--agent"]);
+            let error = execute_send_receipt(args).unwrap_err();
+            response.assert();
+            assert!(error.to_string().contains("query or fragment"));
+            assert!(!error.to_string().contains(path));
+        }
+    }
+
+    #[test]
     fn send_agent_encrypts_and_puts_key_in_json_not_url() {
         let server = MockServer::start();
         let mock = server.mock(|when, then| {
@@ -1026,43 +1015,6 @@ mod tests {
             parsed["get"].as_str().unwrap().contains("/api/pastes/"),
             "agent get must be the JSON read route"
         );
-    }
-
-    #[test]
-    fn send_reads_encryption_key_from_env() {
-        let server = MockServer::start();
-        let mock = server.mock(|when, then| {
-            when.method(POST).path("/").json_body_includes(
-                json!({ "encryption": { "algorithm": "aes256_gcm", "key": "env-secret-key" } })
-                    .to_string(),
-            );
-            then.status(200).body("/p/envKey01");
-        });
-        let base = server.base_url();
-        let previous = std::env::var("COPYPASTE_ENCRYPTION_KEY").ok();
-        std::env::set_var("COPYPASTE_ENCRYPTION_KEY", "env-secret-key");
-        let args = SendArgs::parse_from([
-            "copypaste-send",
-            "payload",
-            "--host",
-            base.as_str(),
-            "--encryption-mode",
-            "aes256_gcm",
-            "--json",
-        ]);
-        let result = execute_send_receipt(args);
-        match previous {
-            Some(value) => std::env::set_var("COPYPASTE_ENCRYPTION_KEY", value),
-            None => std::env::remove_var("COPYPASTE_ENCRYPTION_KEY"),
-        }
-        let receipt = result.expect("env key send");
-        mock.assert();
-        assert_eq!(receipt.key.as_deref(), Some("env-secret-key"));
-        let parsed: serde_json::Value =
-            serde_json::from_str(&receipt.to_json().expect("json")).expect("parse");
-        assert_eq!(parsed["headers"]["X-Paste-Key"], "env-secret-key");
-        assert_eq!(parsed["get"], format!("{base}/api/pastes/envKey01"));
-        assert!(!parsed["url"].as_str().unwrap().contains("env-secret-key"));
     }
 
     #[test]

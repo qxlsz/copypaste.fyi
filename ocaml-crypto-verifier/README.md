@@ -37,9 +37,9 @@ Verifies encryption operations.
   "algorithm": "aes256_gcm",
   "plaintext": "Hello, World!",
   "ciphertext": "base64_encoded_ciphertext",
-  "key": "hex_encoded_key",
-  "nonce": "hex_encoded_nonce",
-  "aad": "additional_authenticated_data"
+  "key": "example-passphrase",
+  "nonce": "base64_encoded_nonce",
+  "salt": "base64_encoded_salt"
 }
 ```
 
@@ -52,7 +52,7 @@ Verifies encryption operations.
 }
 ```
 
-Supported algorithms: `aes256_gcm`, `chacha20_poly1305`, `xchacha20_poly1305`
+The verifier supports `aes256_gcm` and `chacha20_poly1305`. It returns `valid: false` for `xchacha20_poly1305`.
 
 ### POST /verify/signature
 Verifies digital signatures.
@@ -62,8 +62,8 @@ Verifies digital signatures.
 {
   "algorithm": "ed25519",
   "message": "Hello, World!",
-  "signature": "hex_encoded_signature",
-  "public_key": "hex_encoded_public_key"
+  "signature": "base64_encoded_signature",
+  "public_key": "base64_encoded_public_key"
 }
 ```
 
@@ -83,17 +83,20 @@ Supported algorithms: `ed25519`
 ### Local Development
 
 ```bash
-# Install dependencies
-opam install . --deps-only --yes
+# Create a local switch with opam 2.6.1
+# The solver currently selects transitive ocamlfind 1.9.9~preview because
+# stable 1.9.8 excludes OCaml 5.5. No preview package is pinned.
+opam switch create . 5.5.2 --no-install
+opam install . --deps-only --yes --with-test
 
 # Build
-dune build
+opam exec -- dune build
 
 # Run tests
-dune test
+opam exec -- dune test
 
 # Run server
-dune exec bin/server.exe
+opam exec -- dune exec bin/server.exe
 ```
 
 ### Docker
@@ -160,10 +163,10 @@ async fn verify_encryption_with_ocaml(params: VerificationParams) -> Result<bool
 
 ```bash
 # Run unit tests
-dune test
+opam exec -- dune test
 
 # Run with coverage (requires bisect_ppx)
-dune test --instrument-with bisect_ppx
+opam exec -- dune test --instrument-with bisect_ppx
 bisect-ppx-report html
 ```
 

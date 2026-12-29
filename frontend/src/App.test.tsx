@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import "@testing-library/jest-dom/vitest";
@@ -27,6 +27,121 @@ const renderApp = () => {
 };
 
 describe("App", () => {
+  beforeEach(() => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => Response.json({})),
+    );
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("keeps pasted text when a pending mobile edit expires", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("matchMedia", (query: string) => ({ matches: query.includes("max-width") }));
+    vi.stubGlobal("navigator", {
+      clipboard: { readText: async () => "from clipboard" },
+    });
+    renderApp();
+    const editor = screen.getByPlaceholderText(/Type here/);
+    fireEvent.input(editor, { target: { value: "typed" } });
+    const paste = screen.getByRole("button", { name: "Paste" });
+    paste.focus();
+    await act(async () => {
+      fireEvent.click(paste);
+    });
+    expect(editor).toHaveValue("from clipboard");
+    act(() => vi.advanceTimersByTime(250));
+    expect(editor).toHaveValue("from clipboard");
+  });
+
+  it("keeps a draft and reports only an error for oversized UTF-8 clipboard text", async () => {
+    vi.stubGlobal("matchMedia", (query: string) => ({ matches: query.includes("max-width") }));
+    vi.stubGlobal("navigator", { clipboard: { readText: async () => "é".repeat(524289) } });
+    renderApp();
+    const editor = screen.getByPlaceholderText(/Type here/);
+    fireEvent.input(editor, { target: { value: "keep this" } });
+    fireEvent.click(screen.getByRole("button", { name: "Paste" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("exceeds 1 MiB");
+    expect(screen.queryByText("Pasted")).not.toBeInTheDocument();
+    expect(editor).toHaveValue("keep this");
+  });
+
+  it("copies a private agent receipt only on request and never previews its key", async () => {
+    const writeText = vi.fn<(text: string) => Promise<void>>().mockResolvedValue(undefined);
+    vi.stubGlobal("matchMedia", (query: string) => ({ matches: query.includes("max-width") }));
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    const requests: string[] = [];
+    let key = "";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init: RequestInit) => {
+        requests.push(url);
+        if (url === "/api/pastes") {
+          const payload = JSON.parse(String(init.body));
+          key = payload.encryption.key;
+          return Response.json({ id: "example", shareableUrl: "/p/example" });
+        }
+        return Response.json({});
+      }),
+    );
+    renderApp();
+    fireEvent.input(screen.getByPlaceholderText(/Type here/), {
+      target: { value: "Example draft" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "AI agent" }));
+    fireEvent.click(screen.getByRole("button", { name: "Get link" }));
+    const copy = await screen.findByRole("button", { name: "Copy agent receipt" });
+    expect(key.length).toBeGreaterThan(0);
+    expect(writeText).not.toHaveBeenCalled();
+    const url = location.origin + "/p/example";
+    expect(screen.getByLabelText("Share link", { selector: "input" })).toHaveValue(url);
+    expect(document.body.innerHTML).not.toContain(key);
+    fireEvent.click(copy);
+    expect(await screen.findByText("Receipt copied")).toBeInTheDocument();
+    expect(JSON.parse(writeText.mock.calls[0][0])).toEqual({
+      copypaste: 1,
+      url,
+      id: "example",
+      get: location.origin + "/api/pastes/example",
+      algorithm: "aes256_gcm",
+      key,
+      headers: { "X-Paste-Key": key },
+    });
+    expect(
+      requests.every((path) =>
+        ["/api/auth/providers", "/api/collect", "/api/pastes"].includes(path),
+      ),
+    ).toBe(true);
+    expect(document.body.innerHTML).not.toContain(key);
+  });
+
+  it("does not include a discarded encryption key in a plain receipt", async () => {
+    const writeText = vi.fn<(text: string) => Promise<void>>().mockResolvedValue(undefined);
+    vi.stubGlobal("matchMedia", (query: string) => ({ matches: query.includes("max-width") }));
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    vi.stubGlobal("fetch", async () => Response.json({ id: "plain", shareableUrl: "/p/plain" }));
+    renderApp();
+    fireEvent.input(screen.getByPlaceholderText(/Type here/), {
+      target: { value: "Example draft" },
+    });
+    const encrypt = screen.getByRole("button", { name: "Encrypt" });
+    fireEvent.click(encrypt);
+    fireEvent.click(encrypt);
+    fireEvent.click(screen.getByRole("button", { name: "Get link" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Copy agent receipt" }));
+    expect(screen.queryByText("Copy encryption key")).not.toBeInTheDocument();
+    expect(JSON.parse(writeText.mock.calls.at(-1)![0])).toEqual({
+      copypaste: 1,
+      id: "plain",
+      url: location.origin + "/p/plain",
+      get: location.origin + "/api/pastes/plain",
+    });
+  });
+
   it("renders without crashing", () => {
     expect(() => renderApp()).not.toThrow();
   });

@@ -11,6 +11,10 @@ frontend/coverage/
 .env
 .env.*
 !.env.example
+.vercel/
+/copypaste.toml
+*.token
+/copypaste.db*
 *.key
 *.pem
 *.p12

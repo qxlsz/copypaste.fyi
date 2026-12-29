@@ -170,7 +170,7 @@ Verify a local install:
 | `CRYPTO_VERIFIER_URL` | Fly private DNS | OCaml verifier |
 | `COPYPASTE_REQUIRE_CRYPTO_VERIFICATION` | `true` | Fail create if verifier fails |
 
-Full list and Tor/SQLite/admin notes: [CLAUDE.md](CLAUDE.md). Bundles, webhooks, attestations, and steganography stay off — turning their old flags on refuses to start.
+See the [environment reference](docs/environment.md) and [Tor, SQLite and admin notes](CLAUDE.md). Bundles, webhooks, attestations, and steganography stay off — turning their old flags on refuses to start.
 
 ## Deploy
 

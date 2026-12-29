@@ -1,106 +1,40 @@
-# React + TypeScript + Vite
+# copypaste.fyi frontend
 
-This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
+Use Node 22.22.2 or later on the 22 line, Node 24.15 or later on the
+24 line, or Node 26+. These are the versions supported by jsdom.
+Run the following commands from this directory.
 
-## Verifying Webpage Loads
-
-To ensure the webpage loads properly without showing a white screen:
-
-### Unit Tests
-
-```bash
-# Run unit tests to verify components render without errors
-npm run test:load
+```sh
+npm ci
+npm run dev
 ```
 
-### Health Check Tests
+Open the HTTPS address printed by Vite. The development server uses mkcert
+and proxies /api and /raw to the local backend on port 8000. Production
+builds default to /api and require VITE_API_BASE on Vercel. Only public
+configuration belongs in client environment variables.
 
-```bash
-# Run end-to-end tests to verify the webpage loads and functions correctly
+## Checks
+
+```sh
+npm run lint
+npm test -- --run
+npm audit --audit-level=high
+npm audit --omit=dev --audit-level=high
+npm run build
 npm run test:health
 ```
 
-These tests check that:
+The build runs TypeScript before Vite. The browser tests start a local
+preview of the built files on port 44173 and mock API calls. Use the
+default /api base for this build. If the install skipped downloading
+browsers in CI, run `npx playwright install chromium` before the browser tests.
 
-- The page loads without JavaScript errors
-- Core UI elements are present (header, navigation, forms)
-- No critical console errors occur
+## Dependency maintenance
 
-### Manual Verification
-
-1. Start the development server: `npm run dev`
-2. Open http://localhost:5173 in your browser
-3. Verify the page shows content (not a white screen)
-4. Check browser console for any JavaScript errors
-
-## Development
-
-Currently, two official plugins are available:
-
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Babel](https://babeljs.io/) (or [oxc](https://oxc.rs) when used in [rolldown-vite](https://vite.dev/guide/rolldown)) for Fast Refresh
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/) for Fast Refresh
-
-## React Compiler
-
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
-
-## Expanding the ESLint configuration
-
-If you are developing a production application, we recommend updating the configuration to enable type-aware lint rules:
-
-```js
-export default defineConfig([
-  globalIgnores(["dist"]),
-  {
-    files: ["**/*.{ts,tsx}"],
-    extends: [
-      // Other configs...
-
-      // Remove tseslint.configs.recommended and replace with this
-      tseslint.configs.recommendedTypeChecked,
-      // Alternatively, use this for stricter rules
-      tseslint.configs.strictTypeChecked,
-      // Optionally, add this for stylistic rules
-      tseslint.configs.stylisticTypeChecked,
-
-      // Other configs...
-    ],
-    languageOptions: {
-      parserOptions: {
-        project: ["./tsconfig.node.json", "./tsconfig.app.json"],
-        tsconfigRootDir: import.meta.dirname,
-      },
-      // other options...
-    },
-  },
-]);
-```
-
-You can also install [eslint-plugin-react-x](https://github.com/Rel1cx/eslint-react/tree/main/packages/plugins/eslint-plugin-react-x) and [eslint-plugin-react-dom](https://github.com/Rel1cx/eslint-react/tree/main/packages/plugins/eslint-plugin-react-dom) for React-specific lint rules:
-
-```js
-// eslint.config.js
-import reactX from "eslint-plugin-react-x";
-import reactDom from "eslint-plugin-react-dom";
-
-export default defineConfig([
-  globalIgnores(["dist"]),
-  {
-    files: ["**/*.{ts,tsx}"],
-    extends: [
-      // Other configs...
-      // Enable lint rules for React
-      reactX.configs["recommended-typescript"],
-      // Enable lint rules for React DOM
-      reactDom.configs.recommended,
-    ],
-    languageOptions: {
-      parserOptions: {
-        project: ["./tsconfig.node.json", "./tsconfig.app.json"],
-        tsconfigRootDir: import.meta.dirname,
-      },
-      // other options...
-    },
-  },
-]);
-```
+- TypeScript 6.0 is the newest line supported by typescript-eslint 8.79.
+- Monaco 0.58.0 pins DOMPurify 3.4.17. The scoped npm override selects
+  3.5.2 to resolve the high-severity audit finding. Recheck this override
+  when upgrading Monaco and remove it once upstream ships a patched version.
+- Vite 8 uses Rolldown for chunking. Keep the editor and its language
+  workers lazy, and verify both phone textarea and desktop Monaco behavior.

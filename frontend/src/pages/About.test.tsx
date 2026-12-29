@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
@@ -7,12 +7,21 @@ import "@testing-library/jest-dom/vitest";
 import { AboutPage } from "./About";
 
 describe("AboutPage", () => {
-  it("picks Grok VM instructions by default", () => {
+  beforeEach(() => {
+    vi.stubGlobal("fetch", async () => Response.json({ status: "ok", version: "test" }));
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("picks Grok VM instructions by default", async () => {
     render(
       <MemoryRouter>
         <AboutPage />
       </MemoryRouter>,
     );
+    expect(await screen.findByText("ok")).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: /same binary as this site/i })).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: /rsa-260/i })).toBeInTheDocument();
     expect(screen.getByText(/does not encrypt pastes with rsa/i)).toBeInTheDocument();

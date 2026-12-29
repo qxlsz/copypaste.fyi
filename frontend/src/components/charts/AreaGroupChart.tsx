@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useId, useMemo } from "react";
 import {
   area as d3Area,
   curveMonotoneX,
@@ -20,7 +20,6 @@ interface AreaGroupChartProps {
 
 interface ChartComputed {
   pathData: string;
-  gradientId: string;
   xTicks: Array<{ tick: Date; x: number }>;
   yTicks: Array<{ tick: number; y: number }>;
   xScale: ScaleTime<number, number>;
@@ -35,6 +34,7 @@ export const AreaGroupChart = ({
   height = 240,
   color = "var(--color-accent)",
 }: AreaGroupChartProps) => {
+  const gradientId = useId();
   const computed = useMemo<ChartComputed | null>(() => {
     if (data.length === 0) {
       return null;
@@ -69,7 +69,6 @@ export const AreaGroupChart = ({
 
     return {
       pathData: areaGenerator(parsed) ?? "",
-      gradientId: `area-gradient-${Math.random().toString(36).slice(2)}`,
       xTicks: xTickValues.map((tick) => ({ tick, x: xScale(tick) })),
       yTicks: yTickValues.map((tick) => ({ tick, y: yScale(tick) })),
       xScale,
@@ -85,7 +84,7 @@ export const AreaGroupChart = ({
     );
   }
 
-  const { pathData, gradientId, xTicks, yTicks, width, margin } = computed;
+  const { pathData, xTicks, yTicks, width, margin } = computed;
 
   return (
     <svg

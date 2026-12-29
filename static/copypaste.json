@@ -1,0 +1,50 @@
+{
+  "copypaste": 1,
+  "create": "/api/pastes",
+  "read": "/api/pastes/{id}",
+  "write_header": "X-CopyPaste-Write-Token",
+  "key_header": "X-Paste-Key",
+  "encryption": [
+    "aes256_gcm",
+    "chacha20_poly1305",
+    "xchacha20_poly1305",
+    "kyber_hybrid_aes256_gcm"
+  ],
+  "llms": "/llms.txt",
+  "grok_bot": "/grok-bot.md",
+  "open": {
+    "grok": "https://grok.com/?q=",
+    "codex": "https://chatgpt.com/?q=",
+    "chatgpt": "https://chatgpt.com/?q=",
+    "claude": "https://claude.ai/new?q=",
+    "gemini": "https://gemini.google.com/app?q=",
+    "copilot": "https://copilot.microsoft.com/?q=",
+    "perplexity": "https://www.perplexity.ai/search?q="
+  },
+  "note": "POST JSON to create. GET read with X-Paste-Key for encrypted pastes (401 missing, 403 wrong). Missing, burned or expired: 404. Keep keys out of URLs.",
+  "formats": [
+    "plain_text",
+    "markdown",
+    "code",
+    "json",
+    "javascript",
+    "typescript",
+    "python",
+    "rust",
+    "go",
+    "cpp",
+    "kotlin",
+    "java",
+    "csharp",
+    "php",
+    "ruby",
+    "bash",
+    "yaml",
+    "sql",
+    "swift",
+    "html",
+    "css"
+  ],
+  "mcp": "/mcp",
+  "openapi": "/api/openapi.json"
+}

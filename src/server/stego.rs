@@ -1,8 +1,8 @@
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use image::codecs::png::PngEncoder;
-use image::io::{Limits as ImageLimits, Reader as ImageReader};
 use image::{ImageBuffer, ImageEncoder, Rgba, RgbaImage};
+use image::{ImageReader, Limits as ImageLimits};
 use std::{f32::consts::PI, io::Cursor};
 
 const MAX_CARRIER_DIMENSION: u32 = 4096;
@@ -65,7 +65,7 @@ pub fn embed_payload(
             &image,
             image.width(),
             image.height(),
-            image::ColorType::Rgba8,
+            image::ExtendedColorType::Rgba8,
         ) {
             return Err(StegoError::EncodeFailure(error.to_string()));
         }
@@ -317,7 +317,7 @@ mod tests {
         {
             let encoder = image::codecs::png::PngEncoder::new(&mut buffer);
             encoder
-                .write_image(&[255, 0, 0, 255], 1, 1, image::ColorType::Rgba8)
+                .write_image(&[255, 0, 0, 255], 1, 1, image::ExtendedColorType::Rgba8)
                 .expect("encode 1x1 image");
         }
 

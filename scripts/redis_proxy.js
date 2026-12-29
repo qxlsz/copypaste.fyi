@@ -6,7 +6,14 @@ const { URL } = require('url')
 
 const listenPort = parseInt(process.env.REDIS_HTTP_PORT ?? '8787', 10)
 const listenHost = process.env.REDIS_HTTP_HOST ?? '127.0.0.1'
-const redisUrl = new URL(process.env.REDIS_TCP_URL ?? 'redis://127.0.0.1:6380')
+let redisUrl
+try {
+  redisUrl = new URL(process.env.REDIS_TCP_URL ?? 'redis://127.0.0.1:6380')
+} catch {
+  // Node's URL error includes the input, which may contain credentials.
+  console.error('Invalid REDIS_TCP_URL')
+  process.exit(1)
+}
 const maxRequestBytes = 4 * 1024 * 1024
 const allowedArities = new Map([
   ['SET', 3],

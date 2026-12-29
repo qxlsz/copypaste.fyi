@@ -63,6 +63,8 @@ const formatToLanguage = (format: PasteFormat): string => {
   }
 };
 
+const prompt = "Type here or paste your code…";
+
 type EditorModule = typeof import("@monaco-editor/react");
 
 export const MonacoEditor = ({
@@ -74,13 +76,16 @@ export const MonacoEditor = ({
   className,
 }: MonacoEditorProps) => {
   const { theme } = useTheme();
+  const restoreFocus = useRef(false);
   const [editorModule, setEditorModule] = useState<EditorModule | null>(null);
-  const [isMobile, setIsMobile] = useState(false);
+  const [isMobile, setIsMobile] = useState(
+    () => window.matchMedia?.("(max-width: 768px)").matches ?? false,
+  );
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
     const node = textareaRef.current;
-    if (!node || document.activeElement === node) return;
+    if (!node) return;
     if (node.value !== value) node.value = value;
   }, [value]);
 
@@ -113,16 +118,14 @@ export const MonacoEditor = ({
   }, []);
 
   useEffect(() => {
-    if (isMobile) {
-      setEditorModule(null);
-      return;
-    }
+    if (isMobile) return;
 
     let cancelled = false;
     Promise.all([import("@monaco-editor/react"), import("./monacoEnvironment")])
       .then(([module, { configureMonaco }]) => {
         if (!cancelled) {
           module.loader.config({ monaco: configureMonaco() });
+          restoreFocus.current = document.activeElement === textareaRef.current;
           setEditorModule(module);
         }
       })
@@ -149,7 +152,11 @@ export const MonacoEditor = ({
   const isFillHeight = typeof resolvedHeight === "string" && resolvedHeight.includes("%");
   const fillStyle = isFillHeight
     ? { minHeight: 0, height: "100%" as const }
-    : { minHeight: resolvedHeight, height: resolvedHeight, maxHeight: resolvedHeight };
+    : {
+        minHeight: resolvedHeight,
+        height: resolvedHeight,
+        maxHeight: resolvedHeight,
+      };
   const handleBeforeMount = useCallback((monaco: Monaco) => {
     monaco.editor.defineTheme("copypaste-dark", {
       base: "vs-dark",
@@ -173,6 +180,7 @@ export const MonacoEditor = ({
     });
   }, []);
   const handleMount = useCallback((editorInstance: editor.IStandaloneCodeEditor) => {
+    if (restoreFocus.current && document.activeElement === document.body) editorInstance.focus();
     // Disable problematic IntelliSense features that cause control access errors
     editorInstance.updateOptions({
       quickSuggestions: false,
@@ -184,7 +192,7 @@ export const MonacoEditor = ({
     });
   }, []);
 
-  if (!editorModule) {
+  if (isMobile || !editorModule) {
     if (readOnly) {
       return (
         <pre
@@ -206,7 +214,14 @@ export const MonacoEditor = ({
         defaultValue={value}
         onInput={(event) => onChange?.(event.currentTarget.value)}
         onKeyDown={(event) => {
-          if (event.key !== "Tab" || event.metaKey || event.ctrlKey || event.altKey) {
+          if (
+            format === "plain_text" ||
+            event.shiftKey ||
+            event.key !== "Tab" ||
+            event.metaKey ||
+            event.ctrlKey ||
+            event.altKey
+          ) {
             return;
           }
           event.preventDefault();
@@ -222,12 +237,12 @@ export const MonacoEditor = ({
           "h-full w-full resize-none rounded-none border-0 bg-transparent p-4 font-mono text-base text-text placeholder:text-muted-foreground focus:outline-none md:text-sm",
           className,
         )}
-        placeholder="Type here, then Get link. Drop a file if you want."
+        placeholder={prompt}
         spellCheck={false}
         autoCapitalize="off"
         autoCorrect="off"
         autoComplete="off"
-        autoFocus
+        autoFocus={!isMobile}
         enterKeyHint="enter"
         wrap="soft"
         style={fillStyle}
@@ -244,20 +259,23 @@ export const MonacoEditor = ({
     <EditorComponent
       className={className}
       height={resolvedHeight}
-      defaultLanguage="plaintext"
       language={language}
       value={value}
       theme={editorTheme}
       options={{
-        fontSize: isMobile ? 16 : 14,
-        fontFamily: "JetBrains Mono, ui-monospace, SFMono-Regular",
+        ariaLabel: readOnly ? "Paste content" : "Content",
+        placeholder: readOnly ? undefined : prompt,
+        fontSize: 16,
+        lineHeight: 26,
+        padding: { top: 18, bottom: 18 },
+        fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
         minimap: { enabled: false },
         // Show line numbers for code formats; off for prose
         lineNumbers: isProseFormat ? "off" : "on",
         glyphMargin: false,
         folding: false,
         // Highlight current line in edit mode; skip in read-only view
-        renderLineHighlight: readOnly ? "none" : "line",
+        renderLineHighlight: readOnly || isProseFormat ? "none" : "line",
         overviewRulerBorder: false,
         overviewRulerLanes: 0,
         scrollBeyondLastLine: false,
@@ -276,7 +294,7 @@ export const MonacoEditor = ({
         acceptSuggestionOnEnter: "off",
         tabCompletion: "off",
         wordBasedSuggestions: "off",
-        hover: { enabled: false },
+        hover: { enabled: "off" },
         // contextmenu: false prevents Monaco's IDE-specific context menu;
         // the browser's native context menu (copy/paste/select-all) still works.
         contextmenu: false,

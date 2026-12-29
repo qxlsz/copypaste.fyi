@@ -2,14 +2,16 @@ import { Suspense, lazy, useMemo, useState } from "react";
 import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
 import { Command, Plus } from "lucide-react";
 
-import { BrandMark } from "./BrandMark";
+import { Wordmark } from "./BrandMark";
 import { ThemeToggle } from "./ThemeToggle";
 import { useHotkeys } from "../hooks/useHotkeys";
 import { useKeyboardInset } from "../hooks/useKeyboardInset";
 import { useTheme } from "../theme/ThemeContext";
 
 const CommandPalette = lazy(() =>
-  import("./CommandPalette").then((module) => ({ default: module.CommandPalette })),
+  import("./CommandPalette").then((module) => ({
+    default: module.CommandPalette,
+  })),
 );
 
 const iconButtonClasses =
@@ -69,7 +71,7 @@ export const Layout = () => {
   useHotkeys({ shortcut: "ctrl+k", handler: () => setPaletteOpen(true) });
 
   return (
-    <div className="flex h-dvh flex-col overflow-hidden bg-background text-text">
+    <div className="app-shell flex h-dvh flex-col overflow-hidden bg-background text-text">
       {isPaletteOpen ? (
         <Suspense fallback={null}>
           <CommandPalette
@@ -81,16 +83,22 @@ export const Layout = () => {
       ) : null}
 
       <header className="shrink-0 border-b border-border bg-background/80 pt-[env(safe-area-inset-top)] backdrop-blur-md">
-        <div className="flex h-14 items-center gap-1 px-3 sm:px-4">
+        <div className="flex mx-auto h-16 w-full max-w-[1160px] items-center gap-1 px-4 sm:h-[76px] sm:px-8">
           <NavLink
             to="/"
-            className="inline-flex size-11 items-center justify-center text-text focus-visible:outline-none"
+            className="inline-flex items-center text-text"
             aria-label="copypaste.fyi home"
             title="copypaste.fyi"
           >
-            <BrandMark />
+            <Wordmark />
           </NavLink>
           <nav className="ml-auto flex items-center gap-0.5" aria-label="Primary">
+            <NavLink
+              to="/about"
+              className="mr-2 hidden rounded-md px-3 py-2 font-medium text-muted-foreground hover:bg-muted aria-[current]:text-accent sm:block"
+            >
+              About &amp; self-host
+            </NavLink>
             {location.pathname !== "/" && (
               <button
                 type="button"
@@ -105,20 +113,13 @@ export const Layout = () => {
             <button
               type="button"
               onClick={() => setPaletteOpen(true)}
-              className={`${iconButtonClasses} max-sm:hidden`}
+              className={iconButtonClasses}
               aria-label="Open command menu"
               title="Command Menu (⌘K)"
             >
               <Command className="h-4 w-4" aria-hidden="true" />
             </button>
             <ThemeToggle />
-            <NavLink
-              to="/about"
-              className="ml-1 hidden text-[11px] font-medium uppercase tracking-[0.12em] text-muted-foreground transition hover:text-text sm:inline"
-              title="MIT source. Run the same binary at home."
-            >
-              self-host
-            </NavLink>
           </nav>
         </div>
       </header>
@@ -128,7 +129,7 @@ export const Layout = () => {
           className={
             isEditorPage
               ? "flex min-h-0 flex-1 flex-col overflow-hidden"
-              : "min-h-0 flex-1 overflow-auto px-5 py-10 sm:px-6 sm:py-14"
+              : "mx-auto w-full max-w-[1160px] min-h-0 flex-1 overflow-auto px-5 py-10 sm:px-6 sm:py-14"
           }
         >
           <Suspense
@@ -145,9 +146,7 @@ export const Layout = () => {
             <Outlet />
           </Suspense>
         </main>
-        <footer
-          className={`shrink-0 border-t border-border ${isEditorPage ? "hidden sm:block" : ""}`}
-        >
+        <footer className={isEditorPage ? "hidden" : "shrink-0 border-t border-border"}>
           <div className="flex items-center gap-2 px-4 py-3 text-xs text-muted-foreground sm:px-6">
             <span>MIT</span>
             <span aria-hidden="true">·</span>
@@ -163,7 +162,7 @@ export const Layout = () => {
             >
               source
             </a>
-            <span className="ml-auto font-mono">same binary</span>
+            <span className="ml-auto font-mono">copypaste.fyi</span>
           </div>
         </footer>
       </div>

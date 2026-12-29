@@ -2,7 +2,7 @@
 name = "copypaste"
 version = "0.2.0"
 edition = "2021"
-rust-version = "1.88"
+rust-version = "1.89"
 description = "Self-hostable, Rust-powered paste tool — replaces pastebin, transfer.sh, and ix.io"
 license = "MIT"
 repository = "https://github.com/qxlsz/copypaste.fyi"
@@ -22,49 +22,47 @@ exclude = [
 autobins = false
 
 [dependencies]
-ammonia = "4.1"
+ammonia = "4.2"
 async-trait = "0.1"
-clap = { version = "4.5", features = ["derive", "env"] }
-env_logger = "0.10"
+clap = { version = "4.6", features = ["derive", "env"] }
+env_logger = "0.11"
 log = "0.4"
 libc = "0.2"
-nanoid = "0.4"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "json"] }
-rocket = { version = "0.5.1", default-features = false, features = ["json"] }
-utoipa = { version = "4.2", features = ["chrono", "preserve_order"] }
-once_cell = "1.19"
-tokio = { version = "1.0", features = ["full"] }
-thiserror = "1.0"
+nanoid = "0.5"
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls", "query", "json"] }
+rocket = { version = "0.5.5", default-features = false, features = ["json"] }
+utoipa = { version = "6.0", features = ["chrono", "preserve_order"] }
+tokio = { version = "1.55", features = ["full"] }
+thiserror = "2.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-html-escape = "0.2"
-rand = "0.8"
-aes-gcm = { version = "0.10", features = ["aes"] }
-chacha20poly1305 = "0.10"
-ml-kem = { version = "0.2.3", features = ["deterministic", "zeroize"] }
-hkdf = "0.12"
-sha2 = "0.10"
-base64 = "0.21"
-image = { version = "0.24", default-features = false, features = ["png", "bmp"] }
-pulldown-cmark = "0.10"
+html-escape = "0.3"
+rand = "0.10"
+aes-gcm = "0.11"
+chacha20poly1305 = "0.11"
+ml-kem = { version = "0.3.8", features = ["getrandom", "zeroize"] }
+hkdf = "0.13"
+sha2 = "0.11"
+base64 = "0.23"
+image = { version = "0.25", default-features = false, features = ["png", "bmp"] }
+pulldown-cmark = "0.13"
 chrono = { version = "0.4", features = ["serde", "clock"] }
 urlencoding = "2.1"
-data-encoding = "2.4"
-hmac = "0.12"
-sha1 = "0.10"
+data-encoding = "2.12"
+hmac = "0.13"
+sha1 = "0.11"
 hex = "0.4"
-ed25519-dalek = { version = "2.0", features = ["serde"] }
-toml = "0.8"
-rusqlite = { version = "0.31", features = ["bundled"] }
-argon2 = "0.5"
-subtle = "2"
-url = "2"
-zeroize = { version = "1", features = ["alloc"] }
+ed25519-dalek = { version = "3.0", features = ["serde"] }
+toml = "1.2"
+rusqlite = { version = "0.44", features = ["bundled"] }
+argon2 = "0.6"
+subtle = "2.6"
+url = "2.5"
+zeroize = { version = "1.9", features = ["alloc"] }
 
 [dev-dependencies]
-httpmock = "=0.8.2"
-regex = "1.11"
-once_cell = "1.19"
+httpmock = "0.9"
+regex = "1.13"
 
 [lib]
 name = "copypaste"

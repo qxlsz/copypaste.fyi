@@ -5,6 +5,12 @@
    crypto_verifier
    cohttp-lwt-unix
    cohttp
+   cohttp-lwt
+   unix
+   uri
+   logs
+   logs.fmt
+   lwt.unix
    conduit-lwt-unix
    lwt
    yojson))

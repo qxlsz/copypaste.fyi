@@ -19,7 +19,7 @@ export const ThemeProvider = ({ children }: { children: ReactNode }) => {
       root.classList.remove("dark");
     }
     root.dataset.theme = theme;
-    const themeColor = theme === "dark" ? "#121211" : "#f4f1ea";
+    const themeColor = theme === "dark" ? "#10131a" : "#f4f6fa";
     let themeMeta = document.querySelector('meta[name="theme-color"]:not([media])');
     if (!themeMeta) {
       themeMeta = document.createElement("meta");

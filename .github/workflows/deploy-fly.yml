@@ -23,10 +23,12 @@ jobs:
       contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
       - name: Set up Flyctl
-        uses: superfly/flyctl-actions/setup-flyctl@fc53c09e1bc3be6f54706524e3b82c4f462f77be  # v1
+        uses: superfly/flyctl-actions/setup-flyctl@ed8efb33836e8b2096c7fd3ba1c8afe303ebbff1  # 1.6
+        with:
+          version: "0.5.43"
 
       - name: Ensure Fly token is present
         env:
@@ -50,18 +52,23 @@ jobs:
           COPYPASTE_AUTH_TOKEN: ${{ secrets.COPYPASTE_AUTH_TOKEN }}
         run: |
           set -euo pipefail
-          args=()
-          if [[ -n "${COPYPASTE_ADMIN_TOKEN:-}" ]]; then
-            args+=(COPYPASTE_ADMIN_TOKEN="$COPYPASTE_ADMIN_TOKEN")
-          fi
-          if [[ -n "${COPYPASTE_AUTH_TOKEN:-}" ]]; then
-            args+=(COPYPASTE_AUTH_TOKEN="$COPYPASTE_AUTH_TOKEN")
-          fi
-          if [[ ${#args[@]} -eq 0 ]]; then
+          # Keep credentials out of argv. Only single-line base64url tokens
+          # can be represented here, so an invalid value cannot inject a key.
+          assignments=()
+          for name in COPYPASTE_ADMIN_TOKEN COPYPASTE_AUTH_TOKEN; do
+            value="${!name:-}"
+            [[ -n "$value" ]] || continue
+            if [[ ! "$value" =~ ^[A-Za-z0-9_-]+$ ]]; then
+              echo "Invalid base64url value for $name" >&2
+              exit 1
+            fi
+            assignments+=("$name=$value")
+          done
+          if [[ ${#assignments[@]} -eq 0 ]]; then
             echo "No COPYPASTE_* GitHub secrets set; leaving Fly secrets unchanged"
             exit 0
           fi
-          flyctl secrets set --stage "${args[@]}"
+          printf '%s\n' "${assignments[@]}" | flyctl secrets import --stage
 
       - name: Validate fly.toml
         env:
@@ -72,16 +79,13 @@ jobs:
         env:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
         run: |
-          export GIT_COMMIT=$(git rev-parse --short HEAD)
-          export GIT_COMMIT_MESSAGE=$(git log -1 --pretty=%B)
           flyctl deploy --remote-only --strategy rolling --auto-confirm --dockerfile Dockerfile.backend \
-            --build-arg GIT_COMMIT="$GIT_COMMIT" \
-            --build-arg GIT_COMMIT_MESSAGE="$GIT_COMMIT_MESSAGE"
+            --build-arg GIT_COMMIT="$(git rev-parse --short HEAD)"
 
       - name: Setup Node.js
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
         with:
-          node-version: '22'
+          node-version: '26.13.0'
           cache: 'npm'
           cache-dependency-path: frontend/package-lock.json
 

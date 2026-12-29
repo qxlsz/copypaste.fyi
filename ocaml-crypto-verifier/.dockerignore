@@ -1,0 +1,9 @@
+# Compose uses this directory as its own build context.
+**/.env
+**/.env.*
+**/*.token
+**/*.key
+**/*.pem
+**/secrets
+_build/
+_opam/
