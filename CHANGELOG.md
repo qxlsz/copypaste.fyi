@@ -5,6 +5,13 @@ All notable changes to copypaste.fyi are documented here. The project follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Open-with assistant prompts now include the non-consuming
+  `/api/pastes/{id}/preview` URL, so assistants can read a paste without running
+  JavaScript.
+- Vercel now forwards `/raw/{id}` to the backend with no-cache and no-index headers.
+
 ### Added
 
 - First principles and packaging notes: [docs/first-principles.md](docs/first-principles.md),

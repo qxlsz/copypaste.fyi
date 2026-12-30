@@ -16,6 +16,9 @@ describe("OpenWithAgents", () => {
     expect(grok).toHaveAttribute("href", expect.stringContaining("grok.com"));
     expect(codex).toHaveAttribute("href", expect.stringContaining("chatgpt.com"));
     expect(decodeURIComponent(grok.getAttribute("href") ?? "")).not.toContain("dont-leak");
+    expect(decodeURIComponent(grok.getAttribute("href") ?? "")).toContain(
+      "https://www.copypaste.fyi/api/pastes/abc/preview",
+    );
     expect(screen.getByRole("button", { name: "Add to Grok" })).toBeInTheDocument();
     const gmail = screen.getByRole("link", { name: "Share with Gmail" });
     expect(gmail).toHaveAttribute("href", expect.stringContaining("mail.google.com"));

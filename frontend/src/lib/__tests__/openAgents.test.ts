@@ -68,6 +68,18 @@ describe("openAgents", () => {
     );
   });
 
+  it("gives assistants a non-consuming read URL without secrets", () => {
+    const prompt = openPrompt(
+      `https://user:pass@www.copypaste.fyi/p/secret01?key=${KEY}#key=${KEY}`,
+    );
+    expect(prompt).toContain(" https://www.copypaste.fyi/api/pastes/secret01/preview ");
+    expect(prompt).not.toMatch(/\/api\/pastes\/secret01(?!\/preview)/u);
+    expect(prompt).not.toContain("/raw/");
+    expect(prompt).not.toContain(KEY);
+    expect(prompt).not.toContain("user:pass");
+    expect(prompt.endsWith(`\n\n${URL}`)).toBe(true);
+  });
+
   it("strips #key= before handing the URL to Grok", () => {
     const leaked = `${URL}#key=${KEY}`;
     const prompt = openPrompt(leaked);

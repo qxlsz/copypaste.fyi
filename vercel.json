@@ -7,11 +7,12 @@
   "trailingSlash": false,
   "rewrites": [
     { "source": "/api/:path*", "destination": "https://copypaste-fyi-withered-darkness-575.fly.dev/api/:path*" },
+    { "source": "/raw/:path*", "destination": "https://copypaste-fyi-withered-darkness-575.fly.dev/raw/:path*" },
     { "source": "/mcp", "destination": "https://copypaste-fyi-withered-darkness-575.fly.dev/mcp" },
     { "source": "/mcp.json", "destination": "https://copypaste-fyi-withered-darkness-575.fly.dev/mcp.json" },
     { "source": "/health", "destination": "https://copypaste-fyi-withered-darkness-575.fly.dev/health" },
     { "source": "/.well-known/mcp.json", "destination": "https://copypaste-fyi-withered-darkness-575.fly.dev/.well-known/mcp.json" },
-    { "source": "/((?!assets/|api/|mcp|health|llms\\.txt|grok-bot\\.md|install\\.sh|install\\.ps1|theme-boot\\.js|sw\\.js|robots\\.txt|sitemap\\.xml|site\\.webmanifest|\\.well-known/).*)", "destination": "/index.html" }
+    { "source": "/((?!assets/|api/|raw/|mcp|health|llms\\.txt|grok-bot\\.md|install\\.sh|install\\.ps1|theme-boot\\.js|sw\\.js|robots\\.txt|sitemap\\.xml|site\\.webmanifest|\\.well-known/).*)", "destination": "/index.html" }
   ],
   "headers": [
     {
@@ -72,6 +73,24 @@
         {
           "key": "X-Robots-Tag",
           "value": "noindex, nofollow, noarchive, nosnippet, noimageindex"
+        }
+      ]
+    },
+    {
+      "source": "/raw/(.*)",
+      "headers": [
+        {
+          "key": "X-Robots-Tag",
+          "value": "noindex, nofollow, noarchive, nosnippet, noimageindex"
+        }
+      ]
+    },
+    {
+      "source": "/raw/(.*)",
+      "headers": [
+        {
+          "key": "Content-Security-Policy",
+          "value": "default-src 'self'; base-uri 'none'; object-src 'none'; frame-src 'none'; frame-ancestors 'none'; form-action 'self'; connect-src 'self'; img-src 'self' data:; font-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'none'; worker-src 'none'; manifest-src 'self'; media-src 'self'"
         }
       ]
     },
@@ -143,6 +162,15 @@
     },
     {
       "source": "/s/(.*)",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "private, no-store, max-age=0, must-revalidate"
+        }
+      ]
+    },
+    {
+      "source": "/raw/(.*)",
       "headers": [
         {
           "key": "Cache-Control",
