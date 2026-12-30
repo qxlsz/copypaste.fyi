@@ -6,6 +6,7 @@ import { Toaster } from "sonner";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { Layout } from "./components/Layout";
 import { PasteFormPage } from "./pages/PasteForm";
+import { loadedPasteView, loadPasteView } from "./lib/pasteViewLoader";
 import { collectVisit } from "./lib/traffic";
 import { enableCreateChallenge, fetchAuthProviders } from "./api/client";
 
@@ -15,9 +16,11 @@ import { useTheme } from "./theme/ThemeContext";
 // Route-level code splitting: heavy dependencies (Mermaid in About, d3 in
 // Stats) stay out of the initial bundle. The composer stays eager so the
 // primary flow paints immediately.
-const PasteViewPage = lazy(() =>
-  import("./pages/PasteView").then((m) => ({ default: m.PasteViewPage })),
-);
+const LazyPasteViewPage = lazy(loadPasteView);
+const PasteViewPage = () => {
+  const [Page] = useState(() => loadedPasteView() ?? LazyPasteViewPage);
+  return <Page />;
+};
 const StreamViewPage = lazy(() =>
   import("./pages/StreamView").then((m) => ({ default: m.StreamViewPage })),
 );

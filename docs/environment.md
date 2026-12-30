@@ -30,6 +30,8 @@ secrets in browser builds, image arguments, command arguments or URLs.
   Vercel uses the Node range from `frontend/package.json`. CI covers Node
   22.24.0 and 26.13.0. Use `/api` with the checked-in Vercel rewrites or the public Fly API base
   allowed by the CSP. Keep both `vercel.json` files identical.
+  The Vercel renderer for `/p/{id}` (`frontend/middleware.ts`) calls the same
+  API base, resolving a relative value through the `/api` rewrite.
 
 ## Server runtime
 

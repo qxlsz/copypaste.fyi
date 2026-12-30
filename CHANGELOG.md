@@ -7,6 +7,8 @@ All notable changes to copypaste.fyi are documented here. The project follows
 
 ### Fixed
 
+- `/p/{id}` on Vercel now includes the paste in the initial HTML, so it is
+  readable without JavaScript. One-time and encrypted pastes stay hidden.
 - Open-with assistant prompts now include the non-consuming
   `/api/pastes/{id}/preview` URL, so assistants can read a paste without running
   JavaScript.
