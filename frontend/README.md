@@ -14,6 +14,17 @@ and proxies /api and /raw to the local backend on port 8000. Production
 builds default to /api and require VITE_API_BASE on Vercel. Only public
 configuration belongs in client environment variables.
 
+## Server-rendered share links
+
+On Vercel, `middleware.ts` answers `/p/{id}` with the paste already in the
+HTML. `src/server/sharePage.ts` reads the non-consuming
+`/api/pastes/{id}/preview` route without forwarding keys or credentials, and
+the React app then takes over the page. If the backend is slow, rate limited,
+or unavailable, the request falls through to the static app shell.
+`npm run build` bundles the renderer with the built `index.html` into
+`ssr/share-page.generated.js`. `npm run dev` and `npm run preview` serve only
+the static shell.
+
 ## Checks
 
 ```sh

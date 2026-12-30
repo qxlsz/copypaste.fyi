@@ -32,6 +32,7 @@ import {
 } from "../crypto/zk";
 import { formatCountdown } from "../lib/countdown";
 import { isUnifiedDiff } from "../lib/diff";
+import { formatLabel } from "../lib/formatLabel";
 import {
   buildLineAnchorHash,
   formatLineRange,
@@ -40,56 +41,8 @@ import {
 } from "../lib/lineAnchors";
 import { parseMultiFileBundle } from "../lib/multiFile";
 import { parseOpenAgentId, publicPasteUrl } from "../lib/openAgents";
+import { dropShareSeed, peekShareSeed } from "../lib/shareSeed";
 import { sharePayload } from "../lib/whisper";
-
-const formatLabel = (format: string) => {
-  switch (format) {
-    case "plain_text":
-      return "Plain Text";
-    case "markdown":
-      return "Markdown";
-    case "code":
-      return "Code";
-    case "json":
-      return "JSON";
-    case "javascript":
-      return "JavaScript";
-    case "typescript":
-      return "TypeScript";
-    case "python":
-      return "Python";
-    case "rust":
-      return "Rust";
-    case "go":
-      return "Go";
-    case "cpp":
-      return "C++";
-    case "kotlin":
-      return "Kotlin";
-    case "java":
-      return "Java";
-    case "csharp":
-      return "C#";
-    case "php":
-      return "PHP";
-    case "ruby":
-      return "Ruby";
-    case "bash":
-      return "Bash";
-    case "yaml":
-      return "YAML";
-    case "sql":
-      return "SQL";
-    case "swift":
-      return "Swift";
-    case "html":
-      return "HTML";
-    case "css":
-      return "CSS";
-    default:
-      return format;
-  }
-};
 
 const formatEncryption = (
   requiresKey: boolean,
@@ -299,7 +252,12 @@ function Reader() {
     [key, location.key, attempt.number, sensitiveQueryPrefix],
   );
 
+  // Reuse the preview the server already fetched for this page load.
+  const [seed] = useState(() => peekShareSeed(id));
+  useEffect(dropShareSeed, []);
+
   const preview = useQuery({
+    initialData: key ? undefined : seed,
     enabled: Boolean(id) && suppliedKey === undefined && suppliedZkKey === null,
     retry: false,
     staleTime: Infinity,

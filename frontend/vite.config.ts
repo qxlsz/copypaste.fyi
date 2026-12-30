@@ -1,6 +1,7 @@
 import { defineConfig, loadEnv, type UserConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import mkcert from "vite-plugin-mkcert";
+import { buildSharePage } from "./ssr/buildSharePage.ts";
 
 // https://vite.dev/config/
 export default defineConfig(({ mode }) => {
@@ -14,7 +15,7 @@ export default defineConfig(({ mode }) => {
   }
 
   const config: UserConfig = {
-    plugins: [react()],
+    plugins: [react(), buildSharePage(env.VITE_API_BASE)],
     build: {
       sourcemap: false,
       chunkSizeWarningLimit: 1000,
